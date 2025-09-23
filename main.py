@@ -1,15 +1,23 @@
 import numpy as np
 import matplotlib.pyplot as plt
-from src.core import (create_coherent_test_signal, DecimationFilter, 
-                     PerformanceAnalyzer, SNDRAnalyzer, FPGAResourceEstimator, find_maximum_stable_amplitude)
-from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma, CICDecimator)
+from scipy import signal
+from src.core import (
+    CICDecimator,
+    DecimationFilter,
+    FPGAResourceEstimator,
+    PerformanceAnalyzer,
+    SNDRAnalyzer,
+    create_coherent_test_signal,
+    find_maximum_stable_amplitude,
+)
+from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma)
 
 def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_signal_bandwidth_hz=500e3):
     # Calculate nominal OSR for target bandwidth
     nominal_osr = int(base_config.fs / (2 * target_signal_bandwidth_hz))
     
-    # Create OSR sweep around the nominal value (±2 octaves, staying practical)
-    osr_factors = [1/4, 1/2, 1, 2, 4, 8, 16]  # ±2 octaves around nominal
+    # Create OSR sweep around the nominal value (−2 to +4 octaves, staying practical)
+    osr_factors = [1/4, 1/2, 1, 2, 4, 8, 16]  # Extended sweep range around nominal
     osrs = [max(8, int(nominal_osr * factor)) for factor in osr_factors]
     osrs = sorted(list(set(osrs)))  # Remove duplicates and sort
     
@@ -28,7 +36,7 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
     print(f"  Sampling Frequency: {base_config.fs/1e6:.0f} MHz")
     print(f"  Target Signal Bandwidth: {target_signal_bandwidth_hz/1e3:.0f} kHz")
     print(f"  Nominal OSR (fs/2BW): {nominal_osr}")
-    print(f"  OSR Range: {osrs} (bandwidth-aware: ±2 octaves around nominal)")
+    print(f"  OSR Range: {osrs} (bandwidth-aware: −2 to +4 octaves around nominal)")
     print(f"  {'OSR':<6} {'Filter':<12} {'f_out':<8} {'SNDR':<8} {'ENOB':<8} {'SFDR':<8} {'THD':<8} {'Status':<10}")
     print(f"  {'   ':<6} {'      ':<12} {'(kHz)':<8} {'(dB) ':<8} {'    ':<8} {'(dB) ':<8} {'(dB) ':<8} {'      ':<10}")
     print(f"  {'-'*85}")
@@ -56,6 +64,9 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                 if len(test_signal) > config.n_samples:
                     test_signal = test_signal[:config.n_samples]
 
+                # Ensure the architecture configuration uses the coherent tone
+                config.fin = fin_coherent
+
                 # Instantiate architecture
                 try:
                     if architecture_class == SousaFirstOrderRC:
@@ -75,6 +86,7 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                 arch.decimation_filter = DecimationFilter(osr, filter_type)
 
                 processed = arch.process(test_signal)
+                fs_output = config.fs / osr
 
                 if len(processed) < 64:
                     sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
@@ -82,8 +94,7 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                     analyzed_len = 0
                 else:
                     processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-                    fs_output = config.fs / osr
-                    
+
                     # Use comprehensive analysis to get SNDR, SFDR, and THD
                     analysis_results = SNDRAnalyzer.analyze_comprehensive(
                         processed_analyze, fs_output, fin_coherent)
@@ -107,7 +118,7 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                     'output_samples': len(processed),
                     'analyzed_samples': analyzed_len,
                     'fin_coherent': fin_coherent,
-                    'theoretical_enob': PerformanceAnalyzer.theoretical_enob(1, osr),
+                    'theoretical_enob': PerformanceAnalyzer.theoretical_enob(config.order, osr),
                     'config': config
                 }
                 results.append(result)
@@ -165,6 +176,9 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                 if len(test_signal) > config.n_samples:
                     test_signal = test_signal[:config.n_samples]
 
+                # Update configuration with the coherent input tone
+                config.fin = fin_coherent
+
                 # Create Sousa architecture with specific delay and DAC configuration
                 arch = SousaFirstOrderRC(config,
                                        rc_time_constant=100.0/config.fs,  # τ = 100*T_s
@@ -178,6 +192,7 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                 arch.decimation_filter = DecimationFilter(target_osr, "single_stage")
 
                 processed = arch.process(test_signal)
+                fs_output = config.fs / target_osr
 
                 if len(processed) < 64:
                     sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
@@ -185,8 +200,7 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                     analyzed_len = 0
                 else:
                     processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-                    fs_output = config.fs / target_osr
-                    
+
                     # Use comprehensive analysis to get SNDR, SFDR, and THD
                     analysis_results = SNDRAnalyzer.analyze_comprehensive(
                         processed_analyze, fs_output, fin_coherent)
@@ -317,13 +331,16 @@ def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
             # Calculate RC time constant for desired τ/Ts ratio
             Ts = 1.0 / config.fs  # Sampling period
             rc_time_constant = tau_ts_ratio * Ts  # τ = (τ/Ts) × Ts
-            
+
             # Coherent tone
             t, test_signal, fin_coherent = create_coherent_test_signal(
                 config.fs, N_out, target_osr, k=7, amplitude=config.amplitude)
 
             if len(test_signal) > config.n_samples:
                 test_signal = test_signal[:config.n_samples]
+
+            # Align configuration with the coherent stimulus
+            config.fin = fin_coherent
 
             # Create Sousa architecture with specific RC time constant
             arch = SousaFirstOrderRC(config,
@@ -337,6 +354,7 @@ def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
             arch.decimation_filter = DecimationFilter(target_osr, "single_stage")
 
             processed = arch.process(test_signal)
+            fs_output = config.fs / target_osr
 
             if len(processed) < 64:
                 sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
@@ -344,8 +362,7 @@ def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
                 analyzed_len = 0
             else:
                 processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-                fs_output = config.fs / target_osr
-                
+
                 # Use comprehensive analysis to get SNDR, SFDR, and THD
                 analysis_results = SNDRAnalyzer.analyze_comprehensive(
                     processed_analyze, fs_output, fin_coherent)
@@ -514,7 +531,8 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
                 
                 # Process signal
                 processed = arch.process(test_signal)
-                
+                fs_output = config.fs / target_osr
+
                 # Analyze results (use last N_out samples)
                 if len(processed) < 64:
                     sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
@@ -522,8 +540,7 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
                     analyzed_len = 0
                 else:
                     processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-                    fs_output = config.fs / target_osr
-                    
+
                     # Use comprehensive analysis to get SNDR, SFDR, and THD
                     analysis_results = SNDRAnalyzer.analyze_comprehensive(
                         processed_analyze, fs_output, fin_coherent)
@@ -578,7 +595,6 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
                 # Display result
                 lsb_ps = tdc_lsb * 1e12
                 jitter_ps = jitter_rms * 1e12
-                fs_output = config.fs / target_osr
                 print(f"  {lsb_ps:>6.0f}   {jitter_ps:>6.0f}    {fs_output/1e3:>6.0f}   {sndr_db:>6.1f}   {enob:>6.1f}   {sfdr_db:>6.1f}   {thd_db:>6.1f}   {quality:>10}")
                 
             except Exception as e:
@@ -638,17 +654,11 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
     return best_result, results
 
 
-def test_dither_sweep(base_config, arch_name, target_osr=256):
+def test_dither_sweep(base_config, architecture_class, arch_name, target_osr=256):
     print(f"\n🎯 DITHER SWEEP - {arch_name}")
     print("=" * 50)
-    
-    # Architecture mapping - only Sousa supports dither
-    arch_map = {
-        'Sousa 1st-order RC': SousaFirstOrderRC
-    }
-    
-    architecture_class = arch_map.get(arch_name)
-    if not architecture_class:
+
+    if architecture_class != SousaFirstOrderRC:
         print(f"ℹ️  Architecture '{arch_name}' does not support explicit dither (uses inherent noise sources)")
         print("   Note: TDC architectures use jitter and quantization noise instead of comparator dither")
         return None, []
@@ -679,14 +689,17 @@ def test_dither_sweep(base_config, arch_name, target_osr=256):
     
     for dither_amp, dither_label in zip(dither_values, dither_labels):
         try:
-            # Create modulator with dither setting
-            mod = architecture_class(test_config, dither_amplitude=dither_amp)
-            
             # Generate coherent test signal
             t, x, fin = create_coherent_test_signal(
                 test_config.fs, 1024, test_config.osr, k=7, amplitude=test_config.amplitude
             )
-            
+
+            # Align configuration with the coherent input tone
+            test_config.fin = fin
+
+            # Create modulator with dither setting
+            mod = architecture_class(test_config, dither_amplitude=dither_amp)
+
             # Process signal
             mod.reset()
             bits = np.array([mod.process_sample(s) for s in x])
@@ -788,19 +801,11 @@ def test_dither_sweep(base_config, arch_name, target_osr=256):
     return best_result, results
 
 
-def test_msa_sweep(base_config, arch_name, target_osr=256):
+def test_msa_sweep(base_config, architecture_class, arch_name, target_osr=256):
     print(f"\n🔍 MSA SWEEP - {arch_name}")
     print("=" * 50)
-    
-    # Architecture mapping
-    arch_map = {
-        'Sousa 1st-order RC': SousaFirstOrderRC,
-        'VCO-TDC Σ∆': TDCDeltaSigma,
-        'Hybrid VCO-TDC Σ∆': HybridTDCDeltaSigma
-    }
-    
-    architecture_class = arch_map.get(arch_name)
-    if not architecture_class:
+
+    if architecture_class not in {SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma}:
         print(f"❌ Architecture '{arch_name}' not supported for MSA sweep")
         return None, []
     
@@ -849,18 +854,21 @@ def test_msa_sweep(base_config, arch_name, target_osr=256):
                 amplitude=test_amp,
                 rng_seed=test_config.rng_seed
             )
-            
+
+            # Generate coherent test signal
+            t, x, fin = create_coherent_test_signal(
+                test_config_amp.fs, 1024, test_config_amp.osr, k=7, amplitude=test_amp
+            )
+
+            # Align configuration with the coherent tone
+            test_config_amp.fin = fin
+
             # Create modulator with appropriate parameters
             if architecture_class == SousaFirstOrderRC:
                 mod = architecture_class(test_config_amp)
             else:  # TDC architectures
                 mod = architecture_class(test_config_amp)
-            
-            # Generate coherent test signal
-            t, x, fin = create_coherent_test_signal(
-                test_config_amp.fs, 1024, test_config_amp.osr, k=7, amplitude=test_amp
-            )
-            
+
             # Process signal
             mod.reset()
             bits = np.array([mod.process_sample(s) for s in x])
@@ -992,17 +1000,20 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
     
     # Generate test signal once
     try:
+        # Generate coherent test signal
+        t, x, fin = create_coherent_test_signal(
+            test_config.fs, 2048, test_config.osr, k=7, amplitude=test_config.amplitude
+        )
+
+        # Update configuration with coherent tone
+        test_config.fin = fin
+
         # Create modulator
         if architecture_class == SousaFirstOrderRC:
             mod = architecture_class(test_config)
         else:  # TDC architectures
             mod = architecture_class(test_config)
-        
-        # Generate coherent test signal
-        t, x, fin = create_coherent_test_signal(
-            test_config.fs, 2048, test_config.osr, k=7, amplitude=test_config.amplitude
-        )
-        
+
         # Process signal to get bit stream
         mod.reset()
         bits = np.array([mod.process_sample(s) for s in x])
@@ -1054,7 +1065,9 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
     
     print(f"\n{'Config':<25} {'Category':<12} {'SNDR':<8} {'LEs':<6} {'DSPs':<6} {'dB/kLE':<8} {'Quality':<12}")
     print("-" * 85)
-    
+
+    hb_filter_cache = {}
+
     for config in test_configs:
         try:
             # Process different decimation types
@@ -1072,7 +1085,7 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
                 dsp_blocks = 0
                 
             elif config['type'] == 'two_stage':
-                
+
                 # First stage: CIC decimation
                 cic = CICDecimator(
                     decimation_factor=config['cic_ratio'],
@@ -1080,12 +1093,32 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
                     differential_delay=config['M']
                 )
                 cic_output = cic.process(bits)
-                
-                # Second stage: Simple halfband simulation (for resource estimation)
-                # In practice this would be a proper halfband filter
+
                 hb_ratio = config['hb_ratio']
-                output = cic_output[::hb_ratio]  # Simple decimation approximation
-                
+
+                # Retrieve or design a lightweight FIR anti-alias filter
+                if hb_ratio not in hb_filter_cache:
+                    # Choose tap count based on decimation ratio (keep short for speed)
+                    hb_taps = 31 if hb_ratio <= 4 else 47 if hb_ratio <= 8 else 63
+                    if hb_taps % 2 == 0:
+                        hb_taps += 1
+
+                    hb_cutoff = 0.45 / hb_ratio  # Normalized to Nyquist = 0.5
+                    hb_coeffs = signal.firwin(hb_taps, hb_cutoff, window='blackman')
+                    hb_delay = (hb_taps - 1) // 2
+                    hb_filter_cache[hb_ratio] = (hb_coeffs, hb_delay)
+                else:
+                    hb_coeffs, hb_delay = hb_filter_cache[hb_ratio]
+
+                # Apply FIR prior to decimation to suppress aliases
+                hb_filtered = signal.lfilter(hb_coeffs, 1.0, cic_output)
+                if hb_delay > 0 and len(hb_filtered) > hb_delay:
+                    hb_filtered = hb_filtered[hb_delay:]
+                elif hb_delay > 0:
+                    hb_filtered = np.array([])
+
+                output = hb_filtered[::hb_ratio] if len(hb_filtered) >= hb_ratio else hb_filtered
+
                 # Resource estimation for two-stage
                 cic_les = config['L'] * 25 + int(np.log2(config['cic_ratio'])) * 10
                 hb_les = int(np.log2(hb_ratio)) * 15  # Halfband filter logic
@@ -1288,7 +1321,7 @@ def main():
     print(f"  Target FPGA: {base_config.fpga_family}")
     print(f"  Fixed-Point: {'Enabled' if base_config.enable_fixed_point else 'Disabled'}")
     print(f"  Output Length: N_out = 1024 (optimized for maximum speed)")
-    print(f"  OSR Range: Bandwidth-aware ±2 octaves around nominal (practical decimation ratios)")
+    print(f"  OSR Range: Bandwidth-aware sweep from −2 to +4 octaves around nominal (practical decimation ratios)")
     print(f"  Filter Types: single_stage, two_stage (both tested, filter type controlled by test harness)")
     print(f"  Dither: Disabled for speed (enabled only in literature tests)")
     print()
@@ -1375,7 +1408,7 @@ def main():
             # Universal analysis: Dither sweep (all architectures)
             print(f"  🎯 Running dither sweep for {arch_name}...")
             optimal_osr = diminishing_analysis['optimal_osr'] if diminishing_analysis else 256
-            dither_best, dither_results = test_dither_sweep(base_config, arch_name, optimal_osr)
+            dither_best, dither_results = test_dither_sweep(base_config, arch_class, arch_name, optimal_osr)
             
             # Update best result if dither sweep found something better
             if dither_best and dither_best['sndr_db'] > best_result['sndr_db']:
@@ -1389,7 +1422,7 @@ def main():
             
             # Universal analysis: MSA sweep (all architectures)
             print(f"  🔍 Running MSA sweep for {arch_name}...")
-            msa_best, msa_results = test_msa_sweep(base_config, arch_name, optimal_osr)
+            msa_best, msa_results = test_msa_sweep(base_config, arch_class, arch_name, optimal_osr)
             
             # Update best result if MSA sweep found something better
             if msa_best and msa_best['sndr_db'] > best_result['sndr_db']:
