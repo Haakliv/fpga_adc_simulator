@@ -39,7 +39,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         self.loop_gain_reduction = loop_gain_reduction
         self.enable_component_variations = False
         self.enable_thermal_noise = True
-        self.auto_stabilize = False
         
         # Calculate RC time constant 
         if rc_time_constant is not None:
@@ -54,10 +53,12 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         self.dac_type = dac_type
         self.dither_amplitude = dither_amplitude
         self.auto_stabilize = auto_stabilize
-        
+
         # Simplified comparator modeling
         self.effective_hysteresis = self.hysteresis
-        
+        self.decision_time = 0.0
+        self.metastable_time_constant = 0.0
+
         # Calculate thermal noise if enabled
         if self.enable_thermal_noise:
             # 4kTR thermal noise for RC integrator
@@ -76,11 +77,7 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         self.enable_metastability = False  # No metastability
         self.metastable_threshold = 0.001  # Default threshold
         self.metastable_probability = 0.0  # No metastability
-        
-        # Calculate loop filter coefficient
-        # For first-order CT: H(s) = 1/(τs+1) → H(z) with α ≈ dt/τ (for small α)
-        self.alpha = self.dt / self.rc_tau  # Integrator leak coefficient
-        
+
         # Stability and DAC management for excess delay
         self.delay_buffer_size = max(2, int(np.ceil(self.excess_loop_delay)) + 1)
         
@@ -279,10 +276,7 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
                 metastable_prob = self.metastable_probability * np.exp(-abs(input_voltage) / self.metastable_threshold)
                 
                 if self.rng.random() < metastable_prob:
-                    # Enter metastable state - decision time increases exponentially
-                    extended_decision_time = self.decision_time + self.rng.exponential(self.metastable_time_constant)
-                    
-                    # For simplicity, model as delayed decision with possible bit error
+                    # Enter metastable state - model as delayed decision with possible bit error
                     if self.rng.random() < 0.1:  # 10% chance of wrong decision during metastability
                         ideal_output = -self.comparator_state  # Wrong decision
                     else:
@@ -328,9 +322,9 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
             # Floating-point decimation
             return self.decimation_filter.process(modulated)
 
-    def get_fpga_resources(self) -> Dict[str, int]:
+    def get_fpga_resources(self) -> Dict[str, object]:
         base = FPGAResourceEstimator.estimate_resources(1, self.config.osr, self.config.enable_fixed_point)
-        
+
         if self.config.enable_fixed_point:
             # Fixed-point implementation requires specific resources
             extra_logic = 75   # Fixed-point RC math, saturation, rounding
@@ -355,6 +349,21 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
             extra_logic += 30
             extra_dsp += 1
 
+        rc_details = {
+            "tau_over_ts_ratio": self.rc_tau / self.dt,
+            "thermal_noise_rms_uv": getattr(self, "thermal_noise_rms", 0.0) * 1e6,
+            "thermal_noise_enabled": self.enable_thermal_noise,
+        }
+
+        comparator_details = {
+            "threshold_offset_mv": self.comparator_offset * 1000,
+            "hysteresis_spread_mv": self.comparator_hysteresis_spread * 1000,
+            "effective_hysteresis_mv": self.effective_hysteresis * 1000,
+            "decision_time_ratio": self.decision_time_ratio,
+            "metastability_enabled": self.enable_metastability,
+            "noise_rms_mv": getattr(self, "comparator_noise_rms", 0.0) * 1000,
+        }
+
         return {
             "logic_elements": base["logic_elements"] + extra_logic + cic_logic,
             "dsp_blocks": base["dsp_blocks"] + extra_dsp,
@@ -370,36 +379,12 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
                 "loop_gain_mode": self.loop_gain_mode,
                 "fixed_point_enabled": self.config.enable_fixed_point
             },
-            "realistic_rc_integrator": {
-                "signal_bandwidth_hz": self.signal_bandwidth,
-                "rc_tau_factor": self.rc_tau_factor,
-                "nominal_tau_us": self.nominal_rc_tau * 1e6,
-                "actual_tau_us": self.rc_tau * 1e6,
-                "tau_over_ts_ratio": self.rc_tau / self.dt,
-                "nominal_resistance_kohm": self.nominal_resistance / 1e3,
-                "actual_resistance_kohm": self.actual_resistance / 1e3,
-                "actual_capacitance_nf": self.actual_capacitance * 1e9,
-                "resistor_tolerance_percent": self.resistor_tolerance * 100,
-                "capacitor_tolerance_percent": self.capacitor_tolerance * 100,
-                "resistor_variation_factor": self.resistor_factor,
-                "capacitor_variation_factor": self.capacitor_factor,
-                "thermal_noise_rms_uv": self.thermal_noise_rms * 1e6,
-                "component_variations_enabled": self.enable_component_variations,
-                "thermal_noise_enabled": self.enable_thermal_noise
-            },
-            "realistic_comparator": {
-                "threshold_offset_mv": self.comparator_offset * 1000,
-                "hysteresis_spread_mv": self.comparator_hysteresis_spread * 1000,
-                "effective_hysteresis_mv": self.effective_hysteresis * 1000,
-                "input_noise_density_uvrtHz": self.comparator_noise_density * 1e6,
-                "decision_time_ratio": self.decision_time_ratio,
-                "metastability_enabled": self.enable_metastability,
-                "noise_rms_mv": self.comparator_noise_rms * 1000
-            }
+            "realistic_rc_integrator": rc_details,
+            "realistic_comparator": comparator_details,
         }
-    
+
     def get_fixed_point_performance(self) -> Dict:
-        if not self.fixed_point_enabled:
+        if not self.fixed_point_enabled or not hasattr(self, "integrator_format"):
             return {"fixed_point_enabled": False}
         
         # Get integrator overflow statistics
@@ -430,24 +415,30 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
                 self.external_components = 2  # R + C for RC integrator
         return SimpleMetrics()
 
-class TDCDeltaSigma(DeltaSigmaModulator):    
-    def __init__(self, config: SimulationConfig, 
+class TDCDeltaSigma(DeltaSigmaModulator):
+    def __init__(self, config: SimulationConfig,
                  tdc_lsb: float = 10e-12,           # TDC resolution (seconds)
                  jitter_rms: float = 2e-12):        # RMS jitter (seconds)
         self.config = config
-        
+
+        self.dt = 1.0 / config.fs
+
         # Basic TDC parameters - only what's actually used
         self.tdc_lsb = tdc_lsb
         self.jitter_rms = jitter_rms
-        
+
         # Create per-instance RNG for repeatability
         self.rng = np.random.RandomState(config.rng_seed)
-        
-        # Calculate TDC noise components
-        self.sigma_quantization = (tdc_lsb / np.sqrt(12)) * 0.02  # Convert to voltage domain
-        self.sigma_jitter = jitter_rms * 0.02
-        self.sigma_total = np.sqrt(self.sigma_quantization**2 + self.sigma_jitter**2)
-        
+
+        # Noise statistics kept in the time domain for consistency
+        self.sigma_quantization = tdc_lsb / np.sqrt(12)
+        self.sigma_jitter = jitter_rms
+        self.sigma_dnl = 0.1 * tdc_lsb
+        self.sigma_phase_noise = 0.05 * tdc_lsb
+        self.sigma_v2t = 0.02 * tdc_lsb
+        self.sigma_total = np.hypot(self.sigma_quantization, self.sigma_jitter)
+        self.temp_coeff = 50e-6  # Relative drift per Kelvin
+
         # Default attributes needed by reset()
         self.delay_buffer_size = 2
         self.temperature_drift = 0.0
@@ -455,17 +446,18 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         self.decision_pending = False
         self.decision_start_time = 0.0
         self.metastable_state = False
-        
+
         # Additional attributes needed by process_sample
         self.excess_loop_delay = 0.5  # Default excess delay
         self.loop_gain_reduction = 1.0
         self.auto_stabilize = False
         self.enable_component_variations = False
         self.enable_thermal_noise = False  # TDC doesn't use thermal noise
-        
+
         # TDC-specific attributes
         self.v2t_method = "lvds_rc"  # Default voltage-to-time conversion
         self.v2t_gain = 1000.0  # Default V→T gain (ps/mV)
+        self.voltage_to_time = self.v2t_gain * 1e-9  # Seconds per volt (small-signal)
         self.v2t_nonlinearity = 0.01  # 1% nonlinearity
         self.external_components = 0  # No external components by default
         self.enable_metastability = False
@@ -473,64 +465,19 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         self.metastable_probability = 0.0
         self.comparator_offset = 0.0
         self.comparator_hysteresis_spread = 0.0
-        self.comparator_noise_density = 50e-6  # 50 µV/√Hz
         self.comparator_noise_rms = 0.0
         self.decision_time_ratio = 0.05  # 5% of clock period
-        self.clock_frequency = config.fs
-        self.tdc_to_volts = 1.0 / self.v2t_gain * 1e-9  # Convert TDC time to voltage equivalent
-        self.sigma_dnl = 0.1 * tdc_lsb  # DNL noise (10% of LSB)
-        self.sigma_phase_noise = 0.05 * tdc_lsb  # Phase noise (5% of LSB)
-        self.sigma_v2t = 0.02  # V2T conversion noise
-        self.temp_coeff = 50e-6  # Temperature coefficient (50 ppm/°C)
-        
+        self.metastable_time_constant = 0.0
+        self.decision_time = 0.0
+
         # Initialize parent class
         super().__init__(order=1, osr=config.osr, enable_nonlinearity=True)
-        
+
         # TDC state
         self.phase_accumulator = 0.0
-        
+
         # Create decimation filter
         self.decimation_filter = DecimationFilter(config.osr, "two_stage")
-        
-    def _calculate_integrated_phase_noise(self) -> float:
-        # Signal bandwidth defines integration range
-        signal_bw = self.config.fs / (2.0 * self.config.osr)  # Nyquist BW
-        f_min = 1e2   # Start integration at 100 Hz (avoid DC)
-        f_max = signal_bw  # Integrate up to signal bandwidth
-        
-        # Phase noise model: L(f) = L₁ + slope×log10(f/f₁) above corner, floor below
-        def phase_noise_psd(f):
-            """Phase noise L(f) in dBc/Hz as function of offset frequency"""
-            # Convert 1MHz reference to linear scale
-            L_1mhz_linear = 10**(self.phase_noise_psd_1mhz / 10)
-            
-            # Frequency-dependent model
-            if f <= self.phase_noise_corner:
-                # Below corner: use floor value
-                return 10**(self.phase_noise_floor / 10)
-            else:
-                # Above corner: L(f) = L₁ × (f/f₁)^(slope/10) 
-                # slope is in dB/decade, so (f/f₁)^(slope/10) gives dB scaling
-                slope_per_decade = self.phase_noise_slope / 10  # Convert dB/decade to power ratio
-                freq_ratio = f / 1e6  # Normalized to 1MHz reference
-                return L_1mhz_linear * (freq_ratio**(slope_per_decade))
-        
-        # Numerical integration of L(f) over [f_min, f_max]
-        # σφ² = 2 × ∫[f_min to f_max] L(f) df  (factor of 2 for single-sided)
-        n_points = 1000
-        f_array = np.logspace(np.log10(f_min), np.log10(f_max), n_points)
-        df = np.diff(f_array)
-        f_mid = (f_array[1:] + f_array[:-1]) / 2
-        
-        # Integrate L(f) using trapezoidal rule
-        L_f_values = np.array([phase_noise_psd(f) for f in f_mid])
-        sigma_phi_squared = 2 * np.sum(L_f_values * df)  # Phase variance (rad²)
-        
-        # Convert phase noise to time jitter: σt = σφ/(2πfclk)
-        sigma_phi = np.sqrt(sigma_phi_squared)  # Phase noise RMS (radians)
-        sigma_time = sigma_phi / (2 * np.pi * self.clock_frequency)  # Time jitter RMS (seconds)
-        
-        return sigma_time
     
     def reset(self):
         super().reset()
@@ -582,70 +529,49 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         error = x - feedback
         self.state = self.state + (error * self.loop_gain_reduction)
         
-        # Voltage-to-Time conversion with method-specific characteristics
+        # Voltage-to-time conversion with method-specific characteristics
         voltage_input = self.state
-        
-        # Apply V→T conversion with nonlinearity
+        voltage_mv = voltage_input * 1e3
+
         if self.v2t_method == "slope_ramp":
-            # Inverse relationship: time ∝ 1/Vin (with offset for stability)
-            v_offset = 0.1  # Prevent division by zero
-            time_delay = self.v2t_gain / (abs(voltage_input) + v_offset)
+            # Prevent division by zero by biasing the transfer
+            v_offset_mv = 100.0
+            base_delay_ps = self.v2t_gain / (abs(voltage_mv) + v_offset_mv)
             if voltage_input < 0:
-                time_delay *= -1
+                base_delay_ps *= -1
         else:
-            # Linear relationship: time ∝ Vin
-            time_delay = self.v2t_gain * voltage_input
-        
-        # Add V→T nonlinearity (voltage-dependent)
-        if abs(voltage_input) > 0.1:  # Only for significant signals
-            nonlin_factor = 1 + self.v2t_nonlinearity * (voltage_input**2)
-            time_delay *= nonlin_factor
-        
-        # Convert time delay to equivalent voltage for TDC processing
-        equivalent_voltage = time_delay * self.tdc_to_volts
-        
-        # Apply realistic V→T comparator characteristics (offset, noise, hysteresis)
-        equivalent_voltage += self.comparator_offset
-        if self.config.enable_noise:
-            v2t_comparator_noise = self.rng.normal(0, self.comparator_noise_rms)
-            equivalent_voltage += v2t_comparator_noise
-        
-        # Apply realistic TDC noise model
+            base_delay_ps = self.v2t_gain * voltage_mv
+
+        if abs(voltage_input) > 0.1:
+            base_delay_ps *= 1 + self.v2t_nonlinearity * (voltage_input ** 2)
+
+        base_time_s = base_delay_ps * 1e-12
+
+        # Map comparator offset/noise into the time domain
+        base_time_s += self.comparator_offset * self.voltage_to_time
+        if self.config.enable_noise and self.comparator_noise_rms > 0.0:
+            comparator_noise = self.rng.normal(0, self.comparator_noise_rms)
+            base_time_s += comparator_noise * self.voltage_to_time
+
         if self.enable_nonlinearity:
-            # 1. TDC quantization noise
             quantization_noise = self.rng.normal(0, self.sigma_quantization)
-            
-            # 2. Jitter noise (from clock source)
             jitter_noise = self.rng.normal(0, self.sigma_jitter)
-            
-            # 3. DNL noise (code-dependent)
-            tdc_code = int(abs(equivalent_voltage) / self.tdc_lsb) % 256  # 8-bit TDC
+            tdc_code = int(abs(base_time_s) / self.tdc_lsb) % 256  # 8-bit TDC
             dnl_error = self.rng.normal(0, self.sigma_dnl) * (1 + 0.1 * np.sin(2 * np.pi * tdc_code / 256))
-            
-            # 4. Phase noise (low-frequency drift)
             phase_noise = self.rng.normal(0, self.sigma_phase_noise)
-            
-            # 5. V→T conversion noise (method-dependent)
             v2t_noise = self.rng.normal(0, self.sigma_v2t)
-            
-            # 6. Temperature drift (slow variation)
-            temp_variation = self.rng.normal(0, 0.1)  # ±0.1K variation
-            self.temperature_drift += temp_variation * self.temp_coeff * 0.001
-            
-            # Combine all noise sources
-            total_noise = (quantization_noise + jitter_noise + dnl_error + 
-                          phase_noise + v2t_noise + self.temperature_drift)
-            
-            quantizer_input = equivalent_voltage + total_noise
-            
-            # Apply integrator leakage to model drift
-            leak_factor = 0.9999  # Slight leakage for stability
+            temp_variation = self.rng.normal(0, 0.1)
+            self.temperature_drift += temp_variation * self.temp_coeff * self.tdc_lsb
+
+            total_time = (base_time_s + quantization_noise + jitter_noise +
+                          dnl_error + phase_noise + v2t_noise + self.temperature_drift)
+
+            leak_factor = 0.9999
             self.state *= leak_factor
         else:
-            quantizer_input = equivalent_voltage
-        
-        # Realistic 1-bit quantizer with comparator characteristics
-        output = self._realistic_tdc_comparator_decision(quantizer_input)
+            total_time = base_time_s
+
+        output = self._realistic_tdc_comparator_decision(total_time)
         
         self.output_history.append(output)
         if len(self.output_history) > 10:
@@ -653,10 +579,10 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         
         return output
     
-    def _realistic_tdc_comparator_decision(self, input_voltage: float) -> float:
+    def _realistic_tdc_comparator_decision(self, input_time: float) -> float:
         # Determine hysteresis thresholds based on previous state and method
-        hysteresis_level = self.comparator_hysteresis_spread
-        
+        hysteresis_level = self.comparator_hysteresis_spread * self.voltage_to_time
+
         if self.comparator_state > 0:
             # Previous output was +1, need to go below -hysteresis to switch to -1
             threshold_high = hysteresis_level / 2
@@ -667,21 +593,20 @@ class TDCDeltaSigma(DeltaSigmaModulator):
             threshold_low = -hysteresis_level / 2
         
         # Check for clear decision outside hysteresis band
-        if input_voltage > threshold_high:
+        if input_time > threshold_high:
             ideal_output = 1.0
-        elif input_voltage < threshold_low:
+        elif input_time < threshold_low:
             ideal_output = -1.0
         else:
             # In hysteresis band - check for metastability if enabled
-            if self.enable_metastability and abs(input_voltage) < self.metastable_threshold:
+            metastable_threshold_time = self.metastable_threshold * self.voltage_to_time
+            if self.enable_metastability and abs(input_time) < metastable_threshold_time:
                 # Very close to threshold - potential metastability (critical for TDC precision)
-                metastable_prob = self.metastable_probability * np.exp(-abs(input_voltage) / self.metastable_threshold)
-                
+                normalized_input = metastable_threshold_time if metastable_threshold_time > 0 else 1.0
+                metastable_prob = self.metastable_probability * np.exp(-abs(input_time) / normalized_input)
+
                 if self.rng.random() < metastable_prob:
                     # Enter metastable state - more critical for TDC timing precision
-                    extended_decision_time = (self.decision_time_ratio * self.dt + 
-                                            self.rng.exponential(self.metastable_time_constant))
-                    
                     # For TDC, metastability often causes timing errors
                     if self.rng.random() < 0.15:  # 15% chance of timing error during metastability
                         ideal_output = -self.comparator_state  # Wrong decision
@@ -719,7 +644,7 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         
         return self.decimation_filter.process(modulated)
     
-    def get_fpga_resources(self) -> Dict[str, int]:
+    def get_fpga_resources(self) -> Dict[str, object]:
         base = FPGAResourceEstimator.estimate_resources(1, self.config.osr, self.config.enable_fixed_point)
         
         # TDC requires additional resources for:
@@ -759,7 +684,7 @@ class TDCDeltaSigma(DeltaSigmaModulator):
             "v2t_method": self.v2t_method,
             "tdc_resolution_ps": resolution_ps,
             "estimated_jitter_rms_ps": self.jitter_rms * 1e12,
-            "total_noise_equivalent_volts": self.sigma_total,
+            "total_noise_equivalent_seconds": self.sigma_total,
             "v2t_gain_ps_per_mv": self.v2t_gain,
             "v2t_nonlinearity_percent": self.v2t_nonlinearity * 100,
             "excess_loop_delay_cycles": self.excess_loop_delay,
@@ -768,7 +693,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
             "realistic_v2t_comparator": {
                 "threshold_offset_mv": self.comparator_offset * 1000,
                 "hysteresis_spread_mv": self.comparator_hysteresis_spread * 1000,
-                "input_noise_density_uvrtHz": self.comparator_noise_density * 1e6,
                 "decision_time_ratio": self.decision_time_ratio,
                 "metastability_enabled": self.enable_metastability,
                 "noise_rms_mv": self.comparator_noise_rms * 1000,
@@ -786,40 +710,48 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return SimpleMetrics()
 
 class HybridTDCDeltaSigma(DeltaSigmaModulator):
-    def __init__(self, config: SimulationConfig, 
+    def __init__(self, config: SimulationConfig,
                  tdc_lsb: float = 8e-12,           # TDC resolution (8ps typical)
                  jitter_rms: float = 1.5e-12):      # RMS jitter (1.5ps)
         self.config = config
-        
+
+        self.dt = 1.0 / config.fs
+
         # Basic TDC parameters - only what's actually used
         self.tdc_lsb = tdc_lsb
         self.jitter_rms = jitter_rms
-        
+
         # Create per-instance RNG for repeatability
         self.rng = np.random.RandomState(config.rng_seed)
-        
-        # Calculate TDC noise components
-        self.sigma_quantization = (tdc_lsb / np.sqrt(12)) * 0.02  # Convert to voltage domain
-        self.sigma_jitter = jitter_rms * 0.02
-        self.sigma_total = np.sqrt(self.sigma_quantization**2 + self.sigma_jitter**2)
-        
+
+        # Noise statistics in time domain
+        self.sigma_quantization = tdc_lsb / np.sqrt(12)
+        self.sigma_jitter = jitter_rms
+        self.sigma_dnl = 0.1 * tdc_lsb
+        self.sigma_phase_noise = 0.05 * tdc_lsb
+        self.sigma_v2t = 0.02 * tdc_lsb
+        self.sigma_total = np.hypot(self.sigma_quantization, self.sigma_jitter)
+        self.temp_coeff = 50e-6
+
         # Default attributes needed by reset() and other methods
         self.delay_buffer_size = 2
         self.comparator_state = 0.0
         self.decision_pending = False
         self.decision_start_time = 0.0
         self.metastable_state = False
-        
-        # Additional attributes needed by process_sample  
+        self.temperature_drift = 0.0
+
+        # Additional attributes needed by process_sample
         self.excess_loop_delay = 0.5
         self.loop_gain_reduction = 1.0
         self.auto_stabilize = False
         self.enable_component_variations = False
         self.enable_thermal_noise = False
-        
+
         # Hybrid-specific attributes
         self.v2t_method = "threshold_comp"
         self.v2t_gain = 1000.0
+        self.voltage_to_time = self.v2t_gain * 1e-9
         self.v2t_nonlinearity = 0.01
         self.external_components = 0
         self.enable_metastability = False
@@ -827,28 +759,29 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         self.metastable_probability = 0.0
         self.comparator_offset = 0.0
         self.comparator_hysteresis_spread = 0.0
-        self.comparator_noise_density = 50e-6
         self.comparator_noise_rms = 0.0
         self.decision_time_ratio = 0.05
-        
+        self.metastable_time_constant = 0.0
+        self.decision_time = 0.0
+
         # Initialize delay buffer and parent class
         self.delay_buffer = [0.0] * self.delay_buffer_size
-        
-        # Add TDC conversion factor
-        self.tdc_to_volts = 1.0 / self.v2t_gain * 1e-9
-        
-        # Add TDC noise attributes  
-        self.sigma_dnl = 0.1 * tdc_lsb
-        self.sigma_phase_noise = 0.05 * tdc_lsb
-        self.sigma_v2t = 0.02
-        self.temp_coeff = 50e-6
-        
+
         # Initialize parent class
         super().__init__(order=1, osr=config.osr, enable_nonlinearity=True)
-        
+
         # Create decimation filter
         self.decimation_filter = DecimationFilter(config.osr, "two_stage")
-    
+
+    def reset(self):
+        super().reset()
+        self.delay_buffer = [0.0] * self.delay_buffer_size
+        self.temperature_drift = 0.0
+        self.comparator_state = 0.0
+        self.decision_pending = False
+        self.decision_start_time = 0.0
+        self.metastable_state = False
+
     def process_sample(self, x: float) -> float:
         # Implement excess loop delay in feedback path
         if self.excess_loop_delay == 0.0:
@@ -889,54 +822,40 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         
         # TDC quantizer with V→T conversion
         voltage_input = self.state
-        
-        # Apply V→T conversion characteristics for quantizer
+        voltage_mv = voltage_input * 1e3
+
         if self.v2t_method == "time_amp":
-            # Time amplifier: linear voltage→delay relationship
-            time_delay = self.v2t_gain * voltage_input
+            base_delay_ps = self.v2t_gain * voltage_mv
         else:
-            # Threshold/LVDS comparators: limited range, more digital-like
-            # Clip to reasonable range for digital comparators
-            clipped_input = np.clip(voltage_input, -2.0, 2.0)
-            time_delay = self.v2t_gain * clipped_input
-        
-        # Add V→T nonlinearity
+            clipped_mv = np.clip(voltage_mv, -2000.0, 2000.0)
+            base_delay_ps = self.v2t_gain * clipped_mv
+
         if abs(voltage_input) > 0.1:
-            nonlin_factor = 1 + self.v2t_nonlinearity * (voltage_input**2)
-            time_delay *= nonlin_factor
-        
-        # Convert to equivalent voltage for TDC processing
-        equivalent_voltage = time_delay * self.tdc_to_volts
-        
-        # Apply realistic TDC quantizer characteristics (offset, noise, hysteresis)
-        equivalent_voltage += self.comparator_offset
-        if self.config.enable_noise:
-            tdc_quantizer_noise = self.rng.normal(0, self.comparator_noise_rms)
-            equivalent_voltage += tdc_quantizer_noise
-        
-        # Apply realistic TDC quantizer noise
+            base_delay_ps *= 1 + self.v2t_nonlinearity * (voltage_input ** 2)
+
+        base_time_s = base_delay_ps * 1e-12
+
+        base_time_s += self.comparator_offset * self.voltage_to_time
+        if self.config.enable_noise and self.comparator_noise_rms > 0.0:
+            quantizer_noise = self.rng.normal(0, self.comparator_noise_rms)
+            base_time_s += quantizer_noise * self.voltage_to_time
+
         if self.enable_nonlinearity:
-            # Quantization noise
             quantization_noise = self.rng.normal(0, self.sigma_quantization)
-            
-            # Jitter noise (from clock)
             jitter_noise = self.rng.normal(0, self.sigma_jitter)
-            
-            # DNL noise (code-dependent, but reduced for hybrid)
-            tdc_code = int(abs(equivalent_voltage / self.tdc_lsb)) % 128  # 7-bit TDC for hybrid
+            tdc_code = int(abs(base_time_s) / self.tdc_lsb) % 128  # 7-bit TDC for hybrid
             dnl_error = self.rng.normal(0, self.sigma_dnl) * (1 + 0.05 * np.sin(2 * np.pi * tdc_code / 128))
-            
-            # V→T conversion noise (quantizer method-dependent)
             v2t_noise = self.rng.normal(0, self.sigma_v2t)
-            
-            # Total TDC noise
-            total_tdc_noise = quantization_noise + jitter_noise + dnl_error + v2t_noise
-            quantizer_input = equivalent_voltage + total_tdc_noise
+            temp_variation = self.rng.normal(0, 0.1)
+            self.temperature_drift += temp_variation * self.temp_coeff * self.tdc_lsb
+
+            total_time = (base_time_s + quantization_noise + jitter_noise +
+                          dnl_error + v2t_noise + self.temperature_drift)
         else:
-            quantizer_input = equivalent_voltage
-        
+            total_time = base_time_s
+
         # Realistic TDC quantizer with comparator characteristics
-        output = self._realistic_hybrid_tdc_decision(quantizer_input)
+        output = self._realistic_hybrid_tdc_decision(total_time)
         
         self.output_history.append(output)
         if len(self.output_history) > 10:
@@ -944,10 +863,10 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         
         return output
     
-    def _realistic_hybrid_tdc_decision(self, input_voltage: float) -> float:
+    def _realistic_hybrid_tdc_decision(self, input_time: float) -> float:
         # Determine hysteresis thresholds based on previous state and method
-        hysteresis_level = self.comparator_hysteresis_spread
-        
+        hysteresis_level = self.comparator_hysteresis_spread * self.voltage_to_time
+
         if self.comparator_state > 0:
             # Previous output was +1, need to go below -hysteresis to switch to -1
             threshold_high = hysteresis_level / 2
@@ -958,21 +877,20 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
             threshold_low = -hysteresis_level / 2
         
         # Check for clear decision outside hysteresis band
-        if input_voltage > threshold_high:
+        if input_time > threshold_high:
             ideal_output = 1.0
-        elif input_voltage < threshold_low:
+        elif input_time < threshold_low:
             ideal_output = -1.0
         else:
             # In hysteresis band - check for metastability if enabled
-            if self.enable_metastability and abs(input_voltage) < self.metastable_threshold:
+            metastable_threshold_time = self.metastable_threshold * self.voltage_to_time
+            if self.enable_metastability and abs(input_time) < metastable_threshold_time:
                 # Very close to threshold - potential metastability (less critical for hybrid)
-                metastable_prob = self.metastable_probability * np.exp(-abs(input_voltage) / self.metastable_threshold)
-                
+                normalized_input = metastable_threshold_time if metastable_threshold_time > 0 else 1.0
+                metastable_prob = self.metastable_probability * np.exp(-abs(input_time) / normalized_input)
+
                 if self.rng.random() < metastable_prob:
                     # Enter metastable state - less critical for hybrid due to analog integration
-                    extended_decision_time = (self.decision_time_ratio * self.dt + 
-                                            self.rng.exponential(self.metastable_time_constant))
-                    
                     # For hybrid, metastability less likely to cause major errors
                     if self.rng.random() < 0.08:  # 8% chance of error (lower than full TDC)
                         ideal_output = -self.comparator_state  # Wrong decision
@@ -1010,7 +928,7 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         
         return self.decimation_filter.process(modulated)
     
-    def get_fpga_resources(self) -> Dict[str, int]:
+    def get_fpga_resources(self) -> Dict[str, object]:
         """Get FPGA resources for hybrid TDC-ΣΔ with V→T quantizer."""
         base = FPGAResourceEstimator.estimate_resources(1, self.config.osr, self.config.enable_fixed_point)
         
@@ -1041,7 +959,7 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
             "v2t_method": self.v2t_method,
             "tdc_resolution_ps": resolution_ps,
             "estimated_jitter_rms_ps": self.jitter_rms * 1e12,
-            "total_noise_equivalent_volts": self.sigma_total,
+            "total_noise_equivalent_seconds": self.sigma_total,
             "v2t_gain_ps_per_mv": self.v2t_gain,
             "v2t_nonlinearity_percent": self.v2t_nonlinearity * 100,
             "excess_loop_delay_cycles": self.excess_loop_delay,
@@ -1050,7 +968,6 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
             "realistic_tdc_quantizer": {
                 "threshold_offset_mv": self.comparator_offset * 1000,
                 "hysteresis_spread_mv": self.comparator_hysteresis_spread * 1000,
-                "input_noise_density_uvrtHz": self.comparator_noise_density * 1e6,
                 "decision_time_ratio": self.decision_time_ratio,
                 "metastability_enabled": self.enable_metastability,
                 "noise_rms_mv": self.comparator_noise_rms * 1000,

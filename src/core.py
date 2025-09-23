@@ -4,22 +4,38 @@ import matplotlib.pyplot as plt
 from typing import Tuple, Dict
 from architectures import SimulationConfig
 
-def create_coherent_test_signal(fs: float, N_out: int, osr: int, k: int = 7, amplitude: float = 0.5) -> Tuple[np.ndarray, np.ndarray, float]:
-    # Ensure k is coprime with N_out (convert to integers for GCD)
-    k = int(k)
+def create_coherent_test_signal(
+    fs: float,
+    N_out: int,
+    osr: int,
+    k: int = 7,
+    amplitude: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Create a coherent sinusoidal stimulus for a decimated sequence."""
+
     N_out = int(N_out)
-    while np.gcd(k, N_out) != 1:
+    osr = int(osr)
+    if N_out < 2 or osr < 1:
+        raise ValueError("N_out must be >= 2 and osr must be >= 1 for coherent tone generation")
+
+    # Keep the stimulus safely away from DC and Nyquist
+    max_bin = max(1, N_out // 2 - 1)
+    k = max(1, min(int(k), max_bin))
+
+    while np.gcd(k, N_out) != 1 and k < max_bin:
         k += 1
-    
-    # Calculate input parameters
+
+    if np.gcd(k, N_out) != 1:
+        # Fall back to the lowest safe bin if no coprime value was found
+        k = 1
+
     N_in = osr * N_out
     fs_out = fs / osr
-    fin = k * fs_out / N_out  # Coherent tone frequency
-    
-    # Generate time array and signal
-    t = np.arange(N_in) / fs
+    fin = k * fs_out / N_out
+
+    t = np.arange(N_in, dtype=float) / fs
     signal_in = amplitude * np.sin(2 * np.pi * fin * t)
-    
+
     return t, signal_in, fin
 
 class CICDecimator:
@@ -583,8 +599,8 @@ def design_cic_eq(R1: int, N: int = 3, M: int = 1, taps: int = 21, fs_cic: float
     w = 2 * np.pi * f / fs_cic
     eps = 1e-12
     
-    # CIC frequency response: |H_cic(ω)| = |sin(ωRM/2) / sin(ω/2)|^N / R^N
-    Hcic = (np.sin(w * R1 * M / 2 + eps) / np.sin(w / 2 + eps))**N / (R1**N)
+    # CIC frequency response: |H_cic(ω)| = |sin(ω R M / 2) / sin(ω/2)|^N / (R M)^N
+    Hcic = (np.sin(w * R1 * M / 2 + eps) / np.sin(w / 2 + eps))**N / ((R1 * M) ** N)
     
     # Target response: 1/|H_cic(ω)|
     target = 1 / np.maximum(np.abs(Hcic), 1e-6)
@@ -703,7 +719,10 @@ def find_maximum_stable_amplitude(architecture_class, config,
             t, x, fin = create_coherent_test_signal(
                 test_config.fs, 1024, test_config.osr, k=7, amplitude=amp
             )
-            
+
+            # Ensure the architecture sees the coherent tone
+            test_config.fin = fin
+
             # Create and test modulator
             mod = architecture_class(test_config)
             mod.reset()

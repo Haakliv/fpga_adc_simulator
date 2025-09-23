@@ -12,15 +12,18 @@ class RoundingMode(Enum):
     ROUND_UP = "round_up"   # Ceiling (round towards +∞)
 
 class FixedPoint:
-    def __init__(self, word_length: int, fractional_bits: int, 
+    def __init__(self, word_length: int, fractional_bits: int,
                  saturation_mode: SaturationMode = SaturationMode.SATURATE,
                  rounding_mode: RoundingMode = RoundingMode.ROUND):
+        if word_length < 2 or fractional_bits < 0 or word_length <= fractional_bits + 1:
+            raise ValueError("Illegal Q format: need at least 1 sign + integer + fractional bits")
+
         self.word_length = word_length
         self.fractional_bits = fractional_bits
         self.integer_bits = word_length - fractional_bits - 1  # -1 for sign bit
         self.saturation_mode = saturation_mode
         self.rounding_mode = rounding_mode
-        
+
         # Calculate numerical ranges
         self.scale = 2**fractional_bits
         self.max_int = 2**(word_length-1) - 1  # Maximum integer representation
@@ -28,43 +31,59 @@ class FixedPoint:
         self.max_value = self.max_int / self.scale
         self.min_value = self.min_int / self.scale
         self.resolution = 1.0 / self.scale
-        
+
         # Overflow tracking
         self.overflow_count = 0
         self.underflow_count = 0
-        
-    def quantize(self, value: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
-        # Convert to integer representation
-        int_value = value * self.scale
-        
-        # Apply rounding
+
+    def _quantize_to_int(self, value: Union[float, np.ndarray]) -> Union[int, np.ndarray]:
+        value_arr = np.asarray(value, dtype=np.float64)
+        is_scalar = value_arr.ndim == 0
+
+        int_value = value_arr * self.scale
+
         if self.rounding_mode == RoundingMode.TRUNCATE:
             int_value = np.trunc(int_value)
         elif self.rounding_mode == RoundingMode.ROUND:
             int_value = np.round(int_value)
         elif self.rounding_mode == RoundingMode.ROUND_UP:
             int_value = np.ceil(int_value)
-        
-        # Convert to integer
-        int_value = int_value.astype(np.int64) if hasattr(int_value, 'astype') else int(int_value)
-        
-        # Saturate / wrap
-        if np.isscalar(int_value):
-            iv = int_value
-        else:
-            iv = int_value
+
+        int_value = np.asarray(int_value, dtype=np.int64)
 
         if self.saturation_mode == SaturationMode.SATURATE:
-            overflow_hi = iv > self.max_int
-            overflow_lo = iv < self.min_int
-            self.overflow_count += np.count_nonzero(overflow_hi)
-            self.underflow_count += np.count_nonzero(overflow_lo)
-            iv = np.clip(iv, self.min_int, self.max_int)
+            overflow_hi = int_value > self.max_int
+            overflow_lo = int_value < self.min_int
+            self.overflow_count += int(np.count_nonzero(overflow_hi))
+            self.underflow_count += int(np.count_nonzero(overflow_lo))
+            int_value = np.clip(int_value, self.min_int, self.max_int)
         else:
-            # Two's-complement wrap
-            iv = ((iv - self.min_int) % (self.max_int - self.min_int + 1)) + self.min_int
+            overflow_hi = int_value > self.max_int
+            overflow_lo = int_value < self.min_int
+            self.overflow_count += int(np.count_nonzero(overflow_hi))
+            self.underflow_count += int(np.count_nonzero(overflow_lo))
+            span = self.max_int - self.min_int + 1
+            int_value = ((int_value - self.min_int) % span) + self.min_int
 
-        return iv / self.scale
+        if is_scalar:
+            return int(int_value)
+        return int_value
+
+    def to_int(self, value: Union[float, np.ndarray]) -> Union[int, np.ndarray]:
+        return self._quantize_to_int(value)
+
+    def from_int(self, iv: Union[int, np.ndarray]) -> Union[float, np.ndarray]:
+        iv_array = np.asarray(iv, dtype=np.int64)
+        result = iv_array.astype(np.float64) / self.scale
+        if iv_array.ndim == 0:
+            return float(result)
+        return result
+
+    def quantize(self, value: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
+        iv = self._quantize_to_int(value)
+        if isinstance(iv, np.ndarray):
+            return iv.astype(np.float64) / self.scale
+        return float(iv) / self.scale
     
     def get_overflow_stats(self) -> Tuple[int, int]:
         return self.overflow_count, self.underflow_count
@@ -106,22 +125,29 @@ class FixedPointCICDecimator:
                                       saturation_mode, rounding_mode)
         
         # CIC gain and scaling
-        self.cic_gain = (self.R * self.M) ** self.N
-        self.gain_scaling_bits = int(np.log2(self.cic_gain))
-        
-        # State variables (use accumulator format for integrators)
-        self.integrator_states = np.zeros(self.N)
-        self.comb_delays = [np.zeros(self.M) for _ in range(self.N)]
+        self.cic_gain = float((self.R * self.M) ** self.N)
+        if self.cic_gain > 0:
+            self.approx_gain_shift = int(np.floor(np.log2(self.cic_gain)))
+            self.approx_gain_scale = self.cic_gain / (2 ** self.approx_gain_shift)
+        else:
+            self.approx_gain_shift = 0
+            self.approx_gain_scale = 1.0
+
+        # State variables (use accumulator integer domain for integrators/comb)
+        self.integrator_states = np.zeros(self.N, dtype=np.int64)
+        self.comb_delays = [np.zeros(self.M, dtype=np.int64) for _ in range(self.N)]
         self.sample_count = 0
+        self.integrator_peak_abs = 0
         
         # Performance tracking
         self.total_overflow_count = 0
         self.total_underflow_count = 0
         
     def reset(self):
-        self.integrator_states = np.zeros(self.N)
-        self.comb_delays = [np.zeros(self.M) for _ in range(self.N)]
+        self.integrator_states = np.zeros(self.N, dtype=np.int64)
+        self.comb_delays = [np.zeros(self.M, dtype=np.int64) for _ in range(self.N)]
         self.sample_count = 0
+        self.integrator_peak_abs = 0
         self.input_format.reset_overflow_stats()
         self.accumulator_format.reset_overflow_stats()
         self.output_format.reset_overflow_stats()
@@ -130,47 +156,69 @@ class FixedPointCICDecimator:
         
     def process(self, input_signal: np.ndarray) -> Tuple[np.ndarray, dict]:
         output = []
-        
+
+        hi = self.accumulator_format.max_int
+        lo = self.accumulator_format.min_int
+        span = hi - lo + 1
+
         for sample in input_signal:
-            # Quantize input to fixed-point
-            sample_fp = self.input_format.quantize(sample)
-            
-            # Integrator stages (run at high sample rate)
-            current = sample_fp
+            sample_iv = self.input_format.to_int(sample)
+
+            current = sample_iv
             for i in range(self.N):
-                # Add to accumulator (with overflow protection)
-                self.integrator_states[i] += current
-                self.integrator_states[i] = self.accumulator_format.quantize(self.integrator_states[i])
-                current = self.integrator_states[i]
-            
-            # Decimation - only process combs after R samples
+                acc_val = int(self.integrator_states[i] + current)
+
+                if self.accumulator_format.saturation_mode == SaturationMode.SATURATE:
+                    if acc_val > hi:
+                        self.accumulator_format.overflow_count += 1
+                    if acc_val < lo:
+                        self.accumulator_format.underflow_count += 1
+                    acc_val = min(max(acc_val, lo), hi)
+                else:
+                    if acc_val > hi:
+                        self.accumulator_format.overflow_count += 1
+                    if acc_val < lo:
+                        self.accumulator_format.underflow_count += 1
+                    acc_val = ((acc_val - lo) % span) + lo
+
+                self.integrator_states[i] = acc_val
+                current = acc_val
+
+                current_abs = abs(acc_val)
+                if current_abs > self.integrator_peak_abs:
+                    self.integrator_peak_abs = current_abs
+
             if (self.sample_count + 1) % self.R == 0:
-                # Comb stages (run at decimated rate)
                 comb_input = current
-                
+
                 for i in range(self.N):
-                    # Get M-delayed input to this comb stage
-                    delayed_sample = self.comb_delays[i][-1]  # M-1 delay
-                    
-                    # Comb difference: y[n] = x[n] - x[n-M]
+                    delayed_sample = int(self.comb_delays[i][-1])
                     comb_output = comb_input - delayed_sample
-                    comb_output = self.accumulator_format.quantize(comb_output)
-                    
-                    # Update delay line with quantized INPUT to this comb stage
+
+                    if self.accumulator_format.saturation_mode == SaturationMode.SATURATE:
+                        if comb_output > hi:
+                            self.accumulator_format.overflow_count += 1
+                        if comb_output < lo:
+                            self.accumulator_format.underflow_count += 1
+                        comb_output = min(max(comb_output, lo), hi)
+                    else:
+                        if comb_output > hi:
+                            self.accumulator_format.overflow_count += 1
+                        if comb_output < lo:
+                            self.accumulator_format.underflow_count += 1
+                        comb_output = ((comb_output - lo) % span) + lo
+
                     self.comb_delays[i][1:] = self.comb_delays[i][:-1]
                     self.comb_delays[i][0] = comb_input
-                    
-                    # Output of this comb becomes input to next comb
+
                     comb_input = comb_output
-                
-                # Apply gain compensation and output quantization
-                # Divide by CIC gain (shift right by gain_scaling_bits for efficiency)
-                scaled_output = comb_input / self.cic_gain
-                final_output = self.output_format.quantize(scaled_output)
+
+                scaled_output = self.accumulator_format.from_int(comb_input) / self.cic_gain
+                final_output = float(self.output_format.quantize(scaled_output))
                 output.append(final_output)
-            
+
             self.sample_count += 1
-        
+
         # Collect performance statistics
         input_overflows, input_underflows = self.input_format.get_overflow_stats()
         acc_overflows, acc_underflows = self.accumulator_format.get_overflow_stats()
@@ -179,6 +227,10 @@ class FixedPointCICDecimator:
         self.total_overflow_count += input_overflows + acc_overflows + output_overflows
         self.total_underflow_count += input_underflows + acc_underflows + output_underflows
         
+        peak_abs = max(1, int(self.integrator_peak_abs))
+        bits_used = int(np.ceil(np.log2(peak_abs))) + 1  # +sign bit
+        headroom = self.accumulator_format.word_length - bits_used
+
         perf_stats = {
             "input_overflows": input_overflows,
             "input_underflows": input_underflows,
@@ -191,10 +243,11 @@ class FixedPointCICDecimator:
             "theoretical_bit_growth": int(np.ceil(self.N * np.log2(self.R * self.M))),
             "actual_accumulator_bits": self.accumulator_format.word_length,
             "cic_gain": self.cic_gain,
-            "gain_scaling_bits": self.gain_scaling_bits
+            "gain_scaling_bits": self.approx_gain_shift,
+            "acc_headroom_bits": headroom
         }
-        
-        return np.array(output), perf_stats
+
+        return np.asarray(output, dtype=np.float64), perf_stats
 
 class FixedPointDecimationFilter:
     def __init__(self, osr: int, 
@@ -255,21 +308,31 @@ class FixedPointDecimationFilter:
             rounding_mode=rounding_mode
         )
         
-        # Simple equalization (placeholder - would use proper FIR in real implementation)
         if self.R2 > 1:
             self.has_equalization = True
-            # Simple 3-tap compensation filter
-            self.eq_coeffs = np.array([0.25, 0.5, 0.25])  # Basic low-pass
+            taps = 31 if self.R2 <= 8 else 63
+            self.eq_coeffs = self._design_lowpass(taps, self.R2)
         else:
             self.has_equalization = False
             self.eq_coeffs = np.array([1.0])
-        
+
+        self.eq_coeffs_q = self.eq_format.quantize(self.eq_coeffs)
+
         # EQ filter state
-        self.eq_delay_line = np.zeros(len(self.eq_coeffs))
-        
+        self.eq_delay_line = np.zeros(len(self.eq_coeffs_q))
+
+    def _design_lowpass(self, taps: int, decimation: int) -> np.ndarray:
+        n = np.arange(taps) - (taps - 1) / 2
+        cutoff = 0.5 / decimation * 0.9
+        h = np.sinc(2 * cutoff * n)
+        window = np.blackman(taps)
+        h *= window
+        h /= np.sum(h)
+        return h.astype(np.float64)
+
     def reset(self):
         self.cic_filter.reset()
-        self.eq_delay_line = np.zeros(len(self.eq_coeffs))
+        self.eq_delay_line = np.zeros(len(self.eq_coeffs_q))
         self.input_format.reset_overflow_stats()
         self.eq_format.reset_overflow_stats()
         self.output_format.reset_overflow_stats()
@@ -287,25 +350,25 @@ class FixedPointDecimationFilter:
             eq_output = []
             for sample in cic_output:
                 # Update delay line
+                sample_q = float(self.eq_format.quantize(sample))
                 self.eq_delay_line[1:] = self.eq_delay_line[:-1]
-                self.eq_delay_line[0] = sample
-                
-                # Apply FIR filter with fixed-point arithmetic
+                self.eq_delay_line[0] = sample_q
+
                 fir_sum = 0.0
-                for i, coeff in enumerate(self.eq_coeffs):
-                    fir_sum += coeff * self.eq_delay_line[i]
-                
-                # Quantize FIR output
-                fir_sample = self.eq_format.quantize(fir_sum)
-                eq_output.append(fir_sample)
-            
+                for i, coeff in enumerate(self.eq_coeffs_q):
+                    prod = self.eq_format.quantize(coeff * self.eq_delay_line[i])
+                    fir_sum = self.eq_format.quantize(fir_sum + prod)
+
+                eq_output.append(float(fir_sum))
+
             # Final decimation by R2 (simple downsampling)
             if self.R2 > 1:
                 eq_output = eq_output[::self.R2]
-            
+
             # Quantize to final output format
-            final_output = self.output_format.quantize(np.array(eq_output))
-            
+            eq_output_array = np.asarray(eq_output, dtype=np.float64)
+            final_output = self.output_format.quantize(eq_output_array)
+
             # Collect EQ stats
             eq_overflows, eq_underflows = self.eq_format.get_overflow_stats()
             output_overflows, output_underflows = self.output_format.get_overflow_stats()
@@ -314,9 +377,10 @@ class FixedPointDecimationFilter:
                 "eq_underflows": eq_underflows,
                 "decimation_2_overflows": output_overflows,
                 "R1": self.R1,
-                "R2": self.R2
+                "R2": self.R2,
+                "eq_taps": len(self.eq_coeffs_q)
             }
-        
+
         # Combined performance statistics
         combined_stats = {**cic_stats, **eq_stats}
         combined_stats["total_samples_processed"] = len(input_signal)
