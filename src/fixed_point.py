@@ -1,48 +1,20 @@
-"""
-Fixed-point arithmetic module for bit-accurate FPGA simulation.
-
-Implements realistic fixed-point operations with:
-- Configurable word lengths and fractional bits
-- Saturation and rounding modes
-- Overflow detection and handling
-- Bit-accurate CIC and filter operations
-"""
-
 import numpy as np
-from typing import Tuple, Union, Optional
+from typing import Tuple, Union
 from enum import Enum
 
 class SaturationMode(Enum):
-    """Saturation behavior for overflow."""
     WRAP = "wrap"           # Modulo arithmetic (wrap around)
     SATURATE = "saturate"   # Clip to min/max values
     
 class RoundingMode(Enum):
-    """Rounding behavior for quantization."""
     TRUNCATE = "truncate"   # Simply drop LSBs (floor towards zero)
     ROUND = "round"         # Round to nearest (ties to even)
     ROUND_UP = "round_up"   # Ceiling (round towards +∞)
 
 class FixedPoint:
-    """
-    Fixed-point number representation and arithmetic.
-    
-    Format: Qm.n where m = integer bits, n = fractional bits
-    Word length = m + n + 1 (sign bit)
-    """
-    
     def __init__(self, word_length: int, fractional_bits: int, 
                  saturation_mode: SaturationMode = SaturationMode.SATURATE,
                  rounding_mode: RoundingMode = RoundingMode.ROUND):
-        """
-        Initialize fixed-point format.
-        
-        Args:
-            word_length: Total number of bits including sign
-            fractional_bits: Number of fractional bits
-            saturation_mode: How to handle overflow
-            rounding_mode: How to handle quantization
-        """
         self.word_length = word_length
         self.fractional_bits = fractional_bits
         self.integer_bits = word_length - fractional_bits - 1  # -1 for sign bit
@@ -62,15 +34,6 @@ class FixedPoint:
         self.underflow_count = 0
         
     def quantize(self, value: Union[float, np.ndarray]) -> Union[float, np.ndarray]:
-        """
-        Convert floating-point value to fixed-point representation.
-        
-        Args:
-            value: Input floating-point value(s)
-            
-        Returns:
-            Quantized fixed-point value(s)
-        """
         # Convert to integer representation
         int_value = value * self.scale
         
@@ -104,11 +67,9 @@ class FixedPoint:
         return iv / self.scale
     
     def get_overflow_stats(self) -> Tuple[int, int]:
-        """Get overflow and underflow counts."""
         return self.overflow_count, self.underflow_count
     
     def reset_overflow_stats(self):
-        """Reset overflow counters."""
         self.overflow_count = 0
         self.underflow_count = 0
     
@@ -116,36 +77,12 @@ class FixedPoint:
         return f"FixedPoint(Q{self.integer_bits}.{self.fractional_bits}, range=[{self.min_value:.6f}, {self.max_value:.6f}])"
 
 class FixedPointCICDecimator:
-    """
-    Fixed-point CIC decimator with proper bit growth analysis.
-    
-    Implements realistic FPGA CIC filter with:
-    - Accumulator bit growth: log2(R^N) bits per stage
-    - Configurable word lengths per stage
-    - Saturation and overflow handling
-    - Proper scaling and quantization
-    """
-    
     def __init__(self, decimation_factor: int, num_stages: int = 3, 
                  input_word_length: int = 16, input_fractional_bits: int = 15,
                  accumulator_growth_bits: int = None,
                  output_word_length: int = 16, output_fractional_bits: int = 15,
                  saturation_mode: SaturationMode = SaturationMode.SATURATE,
                  rounding_mode: RoundingMode = RoundingMode.ROUND):
-        """
-        Initialize fixed-point CIC decimator.
-        
-        Args:
-            decimation_factor: CIC decimation ratio R
-            num_stages: Number of integrator/comb stages N
-            input_word_length: Input signal word length
-            input_fractional_bits: Input signal fractional bits
-            accumulator_growth_bits: Extra bits for accumulator growth (auto if None)
-            output_word_length: Output signal word length  
-            output_fractional_bits: Output signal fractional bits
-            saturation_mode: Overflow handling mode
-            rounding_mode: Quantization mode
-        """
         self.R = decimation_factor
         self.N = num_stages
         self.M = 1  # Differential delay
@@ -182,7 +119,6 @@ class FixedPointCICDecimator:
         self.total_underflow_count = 0
         
     def reset(self):
-        """Reset filter states and overflow counters."""
         self.integrator_states = np.zeros(self.N)
         self.comb_delays = [np.zeros(self.M) for _ in range(self.N)]
         self.sample_count = 0
@@ -193,15 +129,6 @@ class FixedPointCICDecimator:
         self.total_underflow_count = 0
         
     def process(self, input_signal: np.ndarray) -> Tuple[np.ndarray, dict]:
-        """
-        Process signal through fixed-point CIC filter.
-        
-        Args:
-            input_signal: Input signal array
-            
-        Returns:
-            Tuple of (output_signal, performance_stats)
-        """
         output = []
         
         for sample in input_signal:
@@ -270,12 +197,6 @@ class FixedPointCICDecimator:
         return np.array(output), perf_stats
 
 class FixedPointDecimationFilter:
-    """
-    Fixed-point two-stage decimation filter.
-    
-    Combines fixed-point CIC with FIR equalization/anti-aliasing filter.
-    """
-    
     def __init__(self, osr: int, 
                  input_word_length: int = 16, input_fractional_bits: int = 15,
                  cic_accumulator_growth: int = None,
@@ -284,22 +205,6 @@ class FixedPointDecimationFilter:
                  use_two_stage: bool = True,
                  saturation_mode: SaturationMode = SaturationMode.SATURATE,
                  rounding_mode: RoundingMode = RoundingMode.ROUND):
-        """
-        Initialize fixed-point decimation filter.
-        
-        Args:
-            osr: Oversampling ratio
-            input_word_length: Input signal word length
-            input_fractional_bits: Input signal fractional bits  
-            cic_accumulator_growth: CIC accumulator extra bits
-            eq_word_length: Equalization filter word length
-            eq_fractional_bits: Equalization filter fractional bits
-            output_word_length: Final output word length
-            output_fractional_bits: Final output fractional bits
-            use_two_stage: Enable two-stage decimation
-            saturation_mode: Overflow handling
-            rounding_mode: Quantization mode
-        """
         self.osr = osr
         self.use_two_stage = use_two_stage
         
@@ -363,7 +268,6 @@ class FixedPointDecimationFilter:
         self.eq_delay_line = np.zeros(len(self.eq_coeffs))
         
     def reset(self):
-        """Reset all filter states."""
         self.cic_filter.reset()
         self.eq_delay_line = np.zeros(len(self.eq_coeffs))
         self.input_format.reset_overflow_stats()
@@ -371,15 +275,6 @@ class FixedPointDecimationFilter:
         self.output_format.reset_overflow_stats()
         
     def process(self, input_signal: np.ndarray) -> Tuple[np.ndarray, dict]:
-        """
-        Process signal through fixed-point decimation filter.
-        
-        Args:
-            input_signal: Input signal array
-            
-        Returns:
-            Tuple of (output_signal, performance_stats)
-        """
         # Stage 1: CIC decimation
         cic_output, cic_stats = self.cic_filter.process(input_signal)
         

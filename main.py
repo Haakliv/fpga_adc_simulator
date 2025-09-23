@@ -1,28 +1,10 @@
-"""
-Main simulation script with proper stimulus, CIC decimation, and SNDR analysis.
-Implements coherent tone testing, realistic architectures, and accurate performance measurement.
-"""
-
 import numpy as np
 import matplotlib.pyplot as plt
-import warnings
-warnings.filterwarnings('ignore')
-
-# Import new implementations
 from src.core import (create_coherent_test_signal, DecimationFilter, 
-                     PerformanceAnalyzer, SNDRAnalyzer, FPGAResourceEstimator, CICDecimator, 
-                     find_maximum_stable_amplitude, get_safe_test_amplitude)
-from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma, 
-                              HybridTDCDeltaSigma)
+                     PerformanceAnalyzer, SNDRAnalyzer, FPGAResourceEstimator, find_maximum_stable_amplitude)
+from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma, CICDecimator)
 
 def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_signal_bandwidth_hz=500e3):
-    """
-    Sweep OSR with coherent stimulus and measure SNDR/ENOB for each filter type.
-    OSR range is calculated based on target signal bandwidth: OSR = fs/(2*BW)
-    
-    Args:
-        target_signal_bandwidth_hz: Target signal bandwidth in Hz (default 500 kHz for wideband ADC)
-    """
     # Calculate nominal OSR for target bandwidth
     nominal_osr = int(base_config.fs / (2 * target_signal_bandwidth_hz))
     
@@ -144,15 +126,6 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
 
 
 def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
-    """
-    Sweep excess loop delay × DAC pulse shape combinations for Sousa architecture.
-    Tests the tiny grid: delay ∈ {0, 0.7, 1.0} × DAC ∈ {NRZ, HRZ}
-    
-    Args:
-        base_config: Base configuration
-        arch_name: Architecture name for reporting
-        target_osr: OSR to use for the sweep (default 128 for good precision)
-    """
     # Define sweep parameters
     delays = [0.0, 0.7, 1.0]  # Excess loop delay in clock cycles
     dac_types = ["NRZ", "HRZ"]  # DAC pulse shapes
@@ -311,15 +284,6 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
 
 
 def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
-    """
-    Sweep RC integrator strength (τ/Ts ratios) for Sousa architecture.
-    Tests: τ/Ts ∈ {200, 1k, 10k} to catch leaky-integrator vs. slow-but-clean behavior.
-    
-    Args:
-        base_config: Base configuration
-        arch_name: Architecture name for reporting
-        target_osr: OSR to use for the sweep (default 128 for good precision)
-    """
     # Define τ/Ts ratios to test
     tau_ts_ratios = [200, 1000, 10000]  # τ/Ts ∈ {200, 1k, 10k}
     N_out = 1024
@@ -500,17 +464,6 @@ def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
 
 
 def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
-    """
-    Test TDC quantizer parameter sweep: LSB ∈ {4 ps, 8 ps} × jitter_rms ∈ {1 ps, 3 ps}.
-    
-    Args:
-        base_config: Base simulation configuration
-        arch_name: Architecture name (for display)
-        target_osr: OSR to test at
-        
-    Returns:
-        tuple: (best_result, all_results)
-    """
     print(f"\n  TDC Quantizer Sweep for {arch_name} (OSR={target_osr}, N_out=1024):")
     print(f"  Testing: LSB ∈ {{4 ps, 8 ps}} × jitter_rms ∈ {{1 ps, 3 ps}} (2×2 grid)")
     print(f"  Theory: Lower LSB → better resolution, Lower jitter → better stability")
@@ -550,9 +503,6 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
                     enable_fixed_point=base_config.enable_fixed_point,
                     rng_seed=base_config.rng_seed
                 )
-                
-                # Import TDC architectures 
-                from src.architectures import TDCDeltaSigma, HybridTDCDeltaSigma
                 
                 # Create architecture with specific TDC parameters
                 if "VCO-TDC" in arch_name and "Hybrid" not in arch_name:
@@ -689,17 +639,6 @@ def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
 
 
 def test_dither_sweep(base_config, arch_name, target_osr=256):
-    """
-    Test dither ON/OFF sweep for delta-sigma architectures.
-    
-    Args:
-        base_config: Base simulation configuration
-        arch_name: Architecture name
-        target_osr: Target OSR for testing
-        
-    Returns:
-        tuple: (best_result, all_results)
-    """
     print(f"\n🎯 DITHER SWEEP - {arch_name}")
     print("=" * 50)
     
@@ -850,19 +789,6 @@ def test_dither_sweep(base_config, arch_name, target_osr=256):
 
 
 def test_msa_sweep(base_config, arch_name, target_osr=256):
-    """
-    Test Maximum Stable Amplitude (MSA) sweep for delta-sigma architectures.
-    
-    First finds MSA using binary search, then tests at 0.5× and 0.9× MSA.
-    
-    Args:
-        base_config: Base simulation configuration
-        arch_name: Architecture name
-        target_osr: Target OSR for testing
-        
-    Returns:
-        tuple: (best_result, all_results)
-    """
     print(f"\n🔍 MSA SWEEP - {arch_name}")
     print("=" * 50)
     
@@ -890,7 +816,6 @@ def test_msa_sweep(base_config, arch_name, target_osr=256):
     print(f"🔍 Step 1: Finding MSA for {arch_name} (OSR={target_osr})")
     
     try:
-        from src.core import find_maximum_stable_amplitude
         msa_results = find_maximum_stable_amplitude(architecture_class, test_config)
         msa_value = msa_results['msa']
         
@@ -1035,24 +960,6 @@ def test_msa_sweep(base_config, arch_name, target_osr=256):
 
 
 def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
-    """
-    Test comprehensive decimation chain configurations for FPGA ADC architecture selection.
-    
-    Tests practical decimation configurations including:
-    - Basic CIC: L∈{2,3,4,5} × M∈{1,2} (16 configs)
-    - Two-stage chains: CIC + halfband for high OSR (8 configs) 
-    - Coefficient quantization: {12,14,16} bits (for comparison)
-    
-    Total: ~32 configurations focused on FPGA efficiency vs performance trade-offs.
-    
-    Args:
-        base_config: Base simulation configuration
-        arch_name: Architecture name  
-        target_osr: Target OSR for testing
-        
-    Returns:
-        tuple: (best_result, all_results)
-    """
     print(f"\n🔧 DECIMATION CHAIN SWEEP - {arch_name}")
     print("=" * 60)
     
@@ -1153,7 +1060,6 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
             # Process different decimation types
             if config['type'] == 'cic_basic':
                 # Basic CIC decimation
-                from src.core import CICDecimator
                 cic = CICDecimator(
                     decimation_factor=target_osr,
                     num_stages=config['L'],
@@ -1166,8 +1072,6 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
                 dsp_blocks = 0
                 
             elif config['type'] == 'two_stage':
-                # Two-stage: CIC + Halfband
-                from src.core import CICDecimator
                 
                 # First stage: CIC decimation
                 cic = CICDecimator(
@@ -1189,8 +1093,6 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
                 dsp_blocks = max(1, hb_ratio // 4)  # Halfband may use DSP
                 
             elif config['type'] == 'quantized':
-                # Quantized coefficient CIC
-                from src.core import CICDecimator
                 cic = CICDecimator(
                     decimation_factor=target_osr,
                     num_stages=config['L'],
@@ -1357,8 +1259,6 @@ def analyze_diminishing_returns(results, arch_name, threshold_db=0.5):
 
 
 def main():
-    """Main simulation with proper stimulus and analysis."""
-    
     print("=" * 80)
     print("DELTA-SIGMA ADC COMPREHENSIVE ANALYSIS")
     print("Coherent Stimulus | CIC Decimation | SNDR Analysis | Realistic Physics")
@@ -1812,16 +1712,6 @@ def main():
         plt.savefig('realistic_deltasigma_analysis.png', dpi=300, bbox_inches='tight')
         plt.show()
         
-        # Section 5: Implementation Guidelines
-        print(f"\n\n🔧 IMPLEMENTATION GUIDELINES FOR AGILEX 5")
-        print(f"=" * 50)
-        print(f"   ✓ Coherent stimulus: fin = k×fs_out/N_out")
-        print(f"   ✓ CIC decimation: Sinc³ response with gain normalization")
-        print(f"   ✓ Windowing: Blackman for accurate SNDR measurement")
-        print(f"   ✓ Delay×DAC optimization: HRZ for delay ≥ 0.7 cycles, NRZ otherwise")
-        print(f"   ✓ Fixed-point: Consider for resource optimization")
-        print(f"   ✓ Validation: Include stability and repeatability tests")
-        
         # Section 6: Quick Summary
         print(f"\n\n🎯 FINAL RECOMMENDATION")
         print(f"=" * 50)
@@ -1843,27 +1733,6 @@ def main():
     else:
         print("\n❌ No architectures produced valid results.")
         print("Check implementations and reduce test amplitude if needed.")
-    
-    # Optional: Quick robustness check (commented out by default for speed)
-    # Uncomment the following lines to enable robustness analysis
-    """
-    print("\nOPTIONAL: ROBUSTNESS ANALYSIS")
-    print("=" * 50)
-    
-    try:
-        print("🔧 Running quick robustness test...")
-        mismatch_results = test_mismatch_robustness()
-        jitter_results = test_jitter_analysis()
-        print("✅ Robustness analysis completed successfully!")
-        print("For detailed analysis, call test_comprehensive_robustness() separately.")
-        
-    except Exception as e:
-        print(f"⚠️  Robustness analysis skipped: {str(e)}")
-        print("This is optional and doesn't affect main results.")
-    """
-    
-    print(f"\nAnalysis complete! Results saved as 'realistic_deltasigma_analysis.png'")
-
 
 if __name__ == "__main__":
     main()

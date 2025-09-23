@@ -1,16 +1,8 @@
-"""
-Implementation of realistic delta-sigma ADC architectures with proper physics.
-Implements Sousa 1st-order RC, TDC Σ∆, and proper external component counts.
-"""
-
 import numpy as np
-from typing import Dict, List, Optional, Tuple
-from .core import (create_coherent_test_signal, DeltaSigmaModulator, DecimationFilter, 
-                  PerformanceAnalyzer, SNDRAnalyzer, FPGAResourceEstimator)
+from typing import Dict
+from .core import (DeltaSigmaModulator, DecimationFilter, FPGAResourceEstimator)
 
 class SimulationConfig:
-    """Configuration for delta-sigma simulations."""
-    
     def __init__(self, fs: float = 64e6, fin: float = 1e6, amplitude: float = 0.5, 
                  osr: int = 64, order: int = 1, n_samples: int = 2**14, 
                  quantizer_bits: int = 1, enable_noise: bool = True, 
@@ -34,49 +26,10 @@ class SimulationConfig:
         self.integrator_word_length = 32  # Used for FPGA resource estimation
 
 class SousaFirstOrderRC(DeltaSigmaModulator):
-    """
-    Sousa 1st-order RC delta-sigma modulator (continuous-time).
-    RC integrator + 1-bit quantizer, NRZ feedback (default).
-    External components: R + C = 2.
-    
-    Realistic comparator modeling includes:
-    - Threshold offset (±30-100 mV typical)
-    - Hysteresis spread (5-20 mV)
-    - Input-referred noise (~µV/√Hz)
-    - Finite decision time and metastability
-    """
-
     def __init__(self, config: SimulationConfig, rc_time_constant: float = None,
                  hysteresis: float = 0.0, excess_loop_delay: float = 0.0,
                  dac_type: str = "NRZ", dither_amplitude: float = 0.0,
                  auto_stabilize: bool = False, loop_gain_reduction: float = 1.0):
-        """
-        Args:
-            rc_time_constant: RC time constant τ [s]. If None, calculated from signal bandwidth.
-            signal_bandwidth: Target signal bandwidth [Hz]. If None, defaults to fs/(2*OSR).
-            rc_tau_factor: Factor for τ calculation: τ = rc_tau_factor / (2π·BW). Default 10.0.
-            resistor_tolerance: Resistor tolerance (0.01 = 1%). Affects τ and thermal noise.
-            capacitor_tolerance: Capacitor tolerance (0.05 = 5%). Affects τ.
-            enable_component_variations: Enable Monte Carlo R/C variations.
-            enable_thermal_noise: Enable resistor thermal noise (4kTR).
-            hysteresis: Base comparator hysteresis (default 0.0). Realistic spread added automatically.
-            excess_loop_delay: Excess loop delay in clock cycles (0.0, 0.5, 1.0, etc.).
-                              Real LVDS/comparator + routing typically adds ≥1 cycle.
-            dac_type: "NRZ" (default), "RZ", or "HRZ" (25% duty).
-                     RZ/HRZ can help stabilize with excess delay.
-            dither_amplitude: Uniform dither amplitude at the comparator input.
-            loop_gain_mode: "CT" for physically realistic continuous-time (alpha = 1-a),
-                           "DT" for discrete-time prototype (alpha = 1.0).
-            auto_stabilize: Automatically adjust loop gain and DAC type for stability with delay.
-            
-            Realistic Comparator Parameters:
-            comparator_offset_mv: DC threshold offset in mV. If None, random ±30-100 mV.
-            comparator_hysteresis_mv: Hysteresis spread in mV. If None, random 5-20 mV.
-            comparator_noise_uvrtHz: Input-referred noise density (µV/√Hz). Default 50.
-            decision_time_ratio: Decision time as fraction of clock period (0.05-0.2 typical).
-            enable_metastability: Enable metastability modeling for small input signals.
-            monte_carlo_seed: Separate seed for comparator parameter variations.
-        """
         self.config = config
         
         self.dt = 1.0 / config.fs
@@ -166,18 +119,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         self.metastable_state = False
 
     def theoretical_enob(self, osr: int = None) -> float:
-        """
-        Calculate theoretical ENOB for first-order delta-sigma modulator.
-        
-        For an ideal first-order ΣΔ modulator:
-        ENOB ≈ 1.5 * log2(OSR) - 0.5
-        
-        Args:
-            osr: Oversampling ratio. If None, uses config.osr
-            
-        Returns:
-            Theoretical ENOB in bits
-        """
         if osr is None:
             osr = self.config.osr
         
@@ -216,29 +157,11 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         return theoretical_enob - enob_loss
 
     def theoretical_sndr_db(self, osr: int = None) -> float:
-        """
-        Calculate theoretical SNDR in dB for first-order delta-sigma modulator.
-        
-        Returns:
-            Theoretical SNDR in dB
-        """
         enob = self.theoretical_enob(osr)
         # SNDR ≈ 6.02*ENOB + 1.76 dB
         return 6.02 * enob + 1.76
 
     def process_sample(self, x: float) -> float:
-        """
-        CT 1st-order ΣΔ with RC integrator and NRZ/RZ/HRZ feedback.
-        Includes realistic excess loop delay modeling and compensation.
-
-        IMPORTANT: We "normalize" the per-sample integration so the effective
-        discrete-time loop is v[n] = a*v[n-1] + (x[n] - y[n-1]).
-        This yields the classic 1st-order NTF ≈ (1 - z^{-1}) in-band,
-        giving ~ +20 dB/dec PSD slope on the raw bitstream.
-        
-        Excess loop delay adds z^{-delay} to feedback path, requiring
-        compensation via DAC pulse shaping and/or loop gain adjustment.
-        """
         a = np.exp(-self.dt / self.rc_tau)
 
         # Implement excess loop delay in feedback path
@@ -334,16 +257,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         return output
 
     def _realistic_comparator_decision(self, input_voltage: float) -> float:
-        """
-        Realistic comparator with threshold offset, hysteresis, finite decision time,
-        and metastability modeling.
-        
-        Args:
-            input_voltage: Input voltage to comparator (after offset and noise)
-            
-        Returns:
-            Comparator output (+1 or -1)
-        """
         # Determine hysteresis thresholds based on previous state
         if self.comparator_state > 0:
             # Previous output was +1, need to go below -hysteresis to switch to -1
@@ -400,7 +313,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         return output
 
     def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Process signal through modulator and decimation filter."""
         # Run delta-sigma modulation
         modulated = np.zeros(len(input_signal))
         for i, sample in enumerate(input_signal):
@@ -417,7 +329,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
             return self.decimation_filter.process(modulated)
 
     def get_fpga_resources(self) -> Dict[str, int]:
-        """Get FPGA resource estimates including fixed-point considerations."""
         base = FPGAResourceEstimator.estimate_resources(1, self.config.osr, self.config.enable_fixed_point)
         
         if self.config.enable_fixed_point:
@@ -488,7 +399,6 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
         }
     
     def get_fixed_point_performance(self) -> Dict:
-        """Get fixed-point arithmetic performance statistics."""
         if not self.fixed_point_enabled:
             return {"fixed_point_enabled": False}
         
@@ -514,28 +424,13 @@ class SousaFirstOrderRC(DeltaSigmaModulator):
 
     def get_architecture_metrics(self, test_signal: np.ndarray, 
                                 test_frequency: float):
-        """Return minimal metrics for external component count."""
         # Simple object with just the external_components attribute that main.py uses
         class SimpleMetrics:
             def __init__(self):
                 self.external_components = 2  # R + C for RC integrator
         return SimpleMetrics()
 
-class TDCDeltaSigma(DeltaSigmaModulator):
-    """
-    Time-to-Digital Converter based Delta-Sigma modulator.
-    
-    IMPORTANT: TDC cannot sense voltage directly - requires voltage-to-time conversion.
-    
-    Voltage-to-Time Conversion Options:
-    1. "lvds_rc": LVDS comparator + RC delay (2 external: R+C)
-    2. "vco": Voltage-controlled oscillator (1 external: L or varactor)  
-    3. "slope_ramp": Slope integrator + threshold (2 external: R+C)
-    4. "threshold_delay": Multi-threshold delay chain (0 external, but limited range)
-    
-    The choice affects external component count and performance characteristics.
-    """
-    
+class TDCDeltaSigma(DeltaSigmaModulator):    
     def __init__(self, config: SimulationConfig, 
                  tdc_lsb: float = 10e-12,           # TDC resolution (seconds)
                  jitter_rms: float = 2e-12):        # RMS jitter (seconds)
@@ -598,15 +493,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         self.decimation_filter = DecimationFilter(config.osr, "two_stage")
         
     def _calculate_integrated_phase_noise(self) -> float:
-        """
-        Calculate time-domain jitter from proper phase noise integration.
-        
-        Integrates phase noise L(f) over the in-band offset frequency range
-        to get phase variance σφ², then converts to time jitter: σt = σφ/(2πfclk).
-        
-        Returns:
-            Integrated phase noise as time-domain jitter RMS (seconds)
-        """
         # Signal bandwidth defines integration range
         signal_bw = self.config.fs / (2.0 * self.config.osr)  # Nyquist BW
         f_min = 1e2   # Start integration at 100 Hz (avoid DC)
@@ -647,7 +533,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return sigma_time
     
     def reset(self):
-        """Reset TDC state."""
         super().reset()
         self.phase_accumulator = 0.0
         self.temperature_drift = 0.0
@@ -660,7 +545,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         self.metastable_state = False
     
     def process_sample(self, x: float) -> float:
-        """Process sample through TDC-based modulator with realistic V→T, TDC noise, and loop delay."""
         # Implement excess loop delay in feedback path
         if self.excess_loop_delay == 0.0:
             # No delay - use previous output from history
@@ -770,16 +654,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return output
     
     def _realistic_tdc_comparator_decision(self, input_voltage: float) -> float:
-        """
-        Realistic TDC comparator with method-specific characteristics including
-        threshold offset, hysteresis, finite decision time, and metastability.
-        
-        Args:
-            input_voltage: Input voltage to TDC comparator (after all noise sources)
-            
-        Returns:
-            Comparator output (+1 or -1)
-        """
         # Determine hysteresis thresholds based on previous state and method
         hysteresis_level = self.comparator_hysteresis_spread
         
@@ -839,7 +713,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return output
     
     def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Process signal and apply decimation."""
         modulated = np.zeros(len(input_signal))
         for i, sample in enumerate(input_signal):
             modulated[i] = self.process_sample(sample)
@@ -847,7 +720,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return self.decimation_filter.process(modulated)
     
     def get_fpga_resources(self) -> Dict[str, int]:
-        """Get FPGA resources for TDC implementation with V→T conversion."""
         base = FPGAResourceEstimator.estimate_resources(1, self.config.osr, self.config.enable_fixed_point)
         
         # TDC requires additional resources for:
@@ -907,7 +779,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
 
     def get_architecture_metrics(self, test_signal: np.ndarray, 
                                 test_frequency: float):
-        """Return minimal metrics for external component count."""
         # Simple object with just the external_components attribute that main.py uses
         class SimpleMetrics:
             def __init__(self):
@@ -915,20 +786,6 @@ class TDCDeltaSigma(DeltaSigmaModulator):
         return SimpleMetrics()
 
 class HybridTDCDeltaSigma(DeltaSigmaModulator):
-    """
-    Hybrid TDC-Delta-Sigma modulator (traditional Σ∆ with TDC quantizer).
-    
-    Uses traditional analog integrator with TDC-based quantizer.
-    
-    IMPORTANT: TDC quantizer still needs voltage-to-time conversion at the comparator stage.
-    Common approaches:
-    1. "threshold_comp": Fast threshold comparator (0 external - FPGA logic)
-    2. "lvds_comp": LVDS differential comparator (0 external - built-in LVDS)
-    3. "time_amp": Time amplifier with voltage→propagation delay (1 external: timing cap)
-    
-    External components: Depends on quantizer V→T method.
-    """
-    
     def __init__(self, config: SimulationConfig, 
                  tdc_lsb: float = 8e-12,           # TDC resolution (8ps typical)
                  jitter_rms: float = 1.5e-12):      # RMS jitter (1.5ps)
@@ -993,7 +850,6 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         self.decimation_filter = DecimationFilter(config.osr, "two_stage")
     
     def process_sample(self, x: float) -> float:
-        """Process sample through hybrid TDC-ΣΔ with realistic TDC quantizer V→T conversion and loop delay."""
         # Implement excess loop delay in feedback path
         if self.excess_loop_delay == 0.0:
             # No delay - use previous output from history
@@ -1089,16 +945,6 @@ class HybridTDCDeltaSigma(DeltaSigmaModulator):
         return output
     
     def _realistic_hybrid_tdc_decision(self, input_voltage: float) -> float:
-        """
-        Realistic TDC quantizer with method-specific characteristics for hybrid architecture.
-        Less aggressive than full TDC due to analog integration before quantization.
-        
-        Args:
-            input_voltage: Input voltage to TDC quantizer (after all noise sources)
-            
-        Returns:
-            Comparator output (+1 or -1)
-        """
         # Determine hysteresis thresholds based on previous state and method
         hysteresis_level = self.comparator_hysteresis_spread
         

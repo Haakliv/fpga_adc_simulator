@@ -1,28 +1,10 @@
-"""
-Core delta-sigma modulator implementations with proper stimulus, CIC decimation, and SNDR analysis.
-Implements coherent tone testing, realistic modulator physics, and accurate performance measurement.
-"""
-
 import numpy as np
 from scipy import signal
 import matplotlib.pyplot as plt
-from typing import Tuple, Optional, Dict
-import warnings
+from typing import Tuple, Dict
+from architectures import SimulationConfig
 
 def create_coherent_test_signal(fs: float, N_out: int, osr: int, k: int = 7, amplitude: float = 0.5) -> Tuple[np.ndarray, np.ndarray, float]:
-    """
-    Create coherent test signal with proper stimulus parameters.
-    
-    Args:
-        fs: Sampling frequency
-        N_out: Desired output length (constant, e.g., 4096)
-        osr: Oversampling ratio
-        k: Coherent tone multiplier (small, coprime with N_out)
-        amplitude: Signal amplitude (0-1, where 1.0 is full-scale)
-    
-    Returns:
-        (time_array, signal, actual_fin)
-    """
     # Ensure k is coprime with N_out (convert to integers for GCD)
     k = int(k)
     N_out = int(N_out)
@@ -41,11 +23,6 @@ def create_coherent_test_signal(fs: float, N_out: int, osr: int, k: int = 7, amp
     return t, signal_in, fin
 
 class CICDecimator:
-    """
-    Proper CIC (Cascaded Integrator-Comb) decimator implementation.
-    Implements: integrators → ↓R → combs with proper normalization.
-    """
-    
     def __init__(self, decimation_factor: int, num_stages: int = 3, differential_delay: int = 1):
         self.R = decimation_factor  # Total decimation factor
         self.N = num_stages  # Number of stages (3 for sinc³, classic for 1st-order ΣΔ)
@@ -103,11 +80,6 @@ class CICDecimator:
         return np.array(output)
 
 class TwoStageDecimator:
-    """
-    Two-stage decimation: CIC → FIR equalization/LPF → decimation.
-    Implements R1 * R2 = OSR structure.
-    """
-    
     def __init__(self, osr: int, use_two_stage: bool = True):
         self.osr = osr
         self.use_two_stage = use_two_stage
@@ -135,7 +107,6 @@ class TwoStageDecimator:
             self.eq_delay = 0
     
     def _design_compensation_filters(self):
-        """Design CIC equalization filter and final anti-aliasing filter."""
         # Stage 1: CIC droop equalization (only if needed)
         fs_cic = 1.0  # Normalized frequency for CIC output rate
         
@@ -180,10 +151,6 @@ class TwoStageDecimator:
         
         # Stage 2: Anti-aliasing LPF + decimation by R2 using polyphase
         # Use resample_poly for efficient polyphase implementation
-        # 
-        # Technical Note: resample_poly(window=self.lpf_coeffs) accepts FIR kernels
-        # and provides automatic delay compensation. For exact control of the AA filter,
-        # use scipy.signal.upfirdn with explicit polyphase structure instead.
         try:
             # resample_poly handles delay compensation automatically
             final_output = signal.resample_poly(eq_output, up=1, down=self.R2, 
@@ -201,17 +168,9 @@ class TwoStageDecimator:
             return lpf_output[::self.R2] if len(lpf_output) >= self.R2 else lpf_output
 
 class SNDRAnalyzer:
-    """
-    Proper SNDR measurement with windowing and harmonic rejection.
-    """
-    
     @staticmethod
     def analyze_sndr(signal: np.ndarray, fs: float, fin: float, 
                      n_harmonics: int = 5, guard_bins: int = 2) -> Tuple[float, float]:
-        """
-        Measure SNDR with proper windowing and harmonic notching.
-        Uses one-sided spectrum for consistent power calculation.
-        """
         N = len(signal)
         if N < 64:
             return -100.0, -16.0  # Invalid for short signals
@@ -277,20 +236,6 @@ class SNDRAnalyzer:
     def analyze_comprehensive(signal: np.ndarray, fs: float, fin: float, 
                             n_harmonics: int = 5, guard_bins: int = 2,
                             idle_tone_threshold_db: float = -80.0) -> dict:
-        """
-        Comprehensive spectral analysis including SNDR, SFDR, THD, and idle-tone detection.
-        
-        Args:
-            signal: Time domain signal
-            fs: Sampling frequency
-            fin: Input frequency
-            n_harmonics: Number of harmonics to analyze
-            guard_bins: Guard bins around tones
-            idle_tone_threshold_db: Threshold for idle tone detection (dB below fundamental)
-            
-        Returns:
-            Dictionary with analysis results
-        """
         N = len(signal)
         if N < 64:
             return {
@@ -438,32 +383,8 @@ class SNDRAnalyzer:
     
     @staticmethod
     def theoretical_enob(order: int, osr: int) -> float:
-        """Calculate theoretical ENOB for delta-sigma modulator using correct formula.
-        
-        Args:
-            order: Modulator order (WARNING: only 1st-order implementation available)
-            osr: Oversampling ratio
-            
-        Returns:
-            Theoretical ENOB in bits
-            
-        Note:
-            This function calculates theoretical performance, but only 1st-order
-            modulators are properly implemented in this codebase. Higher-order
-            theoretical values are provided for reference only.
-        """
-        # Correct formula: SNR ≈ 6.02*N + 1.76 + 10*log10(((2*L+1)/(π^(2*L))) * OSR^(2*L+1))
-        # where L is modulator order, N is quantizer bits (1 for 1-bit)
         if osr <= 0:
             return 0.0
-        
-        if order > 1:
-            import warnings
-            warnings.warn(
-                f"Theoretical ENOB calculated for order {order}, but only 1st-order "
-                f"modulators are properly implemented. Use theoretical values for "
-                f"reference only.", UserWarning
-            )
         
         # For 1-bit quantizer
         N_bits = 1
@@ -550,14 +471,6 @@ class DeltaSigmaModulator:
         
         return output
 
-    # NOTE: 2nd-order implementation removed due to oversimplification
-    # A proper 2nd-order implementation would require:
-    # - Correct loop coefficients (a₁, k₁) 
-    # - Feed-forward/feedback topology options
-    # - Excess loop delay compensation
-    # - Proper scaling and stability analysis
-    # Use only 1st-order for reliable results.
-    
     def process(self, input_signal: np.ndarray) -> np.ndarray:
         """Process complete signal."""
         output = np.zeros(len(input_signal))
@@ -566,20 +479,6 @@ class DeltaSigmaModulator:
         return output
 
 class DecimationFilter:
-    """
-    Wrapper for decimation filters with proper two-stage implementation.
-    
-    Implementation Notes:
-    - Uses scipy.signal.resample_poly() with FIR window parameter for polyphase decimation
-    - resample_poly() provides automatic delay compensation and efficient implementation
-    - For exact control of anti-aliasing filter design, consider using scipy.signal.upfirdn
-      with explicit polyphase structure instead of relying on resample_poly's built-in design
-      
-    Example of exact control alternative:
-        # Instead of: resample_poly(x, up=1, down=R, window=h)
-        # Use: upfirdn(h, x, up=1, down=R) with manual delay compensation
-    """
-    
     def __init__(self, decimation_factor: int, filter_type: str = "two_stage"):
         self.decimation_factor = decimation_factor
         self.filter_type = filter_type
@@ -596,23 +495,10 @@ class DecimationFilter:
         return self.decimator.process(input_signal)
 
 class PerformanceAnalyzer:
-    """Performance analysis with proper SNDR measurement."""
     
     @staticmethod
     def analyze_signal(signal: np.ndarray, fs: float, fin: float, 
                       plot: bool = False) -> Tuple[float, float]:
-        """
-        Analyze signal performance using proper SNDR measurement.
-        
-        Args:
-            signal: Decimated output signal
-            fs: Output sampling frequency
-            fin: Input frequency
-            plot: Whether to generate plots
-        
-        Returns:
-            (sndr_db, enob)
-        """
         if len(signal) < 64:
             return -100.0, -16.0
         
@@ -688,19 +574,6 @@ class FPGAResourceEstimator:
         }
 
 def design_cic_eq(R1: int, N: int = 3, M: int = 1, taps: int = 21, fs_cic: float = 1.0) -> np.ndarray:
-    """
-    Design CIC droop equalization filter using least-squares method.
-    
-    Args:
-        R1: CIC decimation factor
-        N: Number of CIC stages
-        M: CIC differential delay
-        taps: Number of equalizer taps (odd)
-        fs_cic: CIC output sampling rate (fs_in / R1)
-    
-    Returns:
-        Equalizer impulse response coefficients
-    """
     # Handle case where no equalization is requested
     if taps <= 0:
         return np.array([1.0])  # Unity impulse response (no filtering)
@@ -732,23 +605,6 @@ def design_cic_eq(R1: int, N: int = 3, M: int = 1, taps: int = 21, fs_cic: float
     return h / np.sum(h)
 
 def auto_factor_osr(OSR_total: int) -> Tuple[int, int, int, int]:
-    """
-    Automatically factor OSR into R1 and R2, and determine optimal tap counts
-    for EQ and AA filters based on the factorization.
-    
-    Strategy (Updated for optimal performance):
-    - For OSR ≤ 64: prefer single-stage (minimal CIC droop, second FIR narrows passband)
-    - R1 = largest power-of-two ≤ OSR/2 (user recommendation)
-    - Only enable EQ when R1 ≥ 32 (avoid over-boost for small R1)
-    - EQ taps scale with R1: fewer taps for smaller R1
-    - AA taps scale with R2 transition band requirements
-    
-    Args:
-        OSR_total: Total oversampling ratio
-        
-    Returns:
-        Tuple of (R1, R2, eq_taps, aa_taps)
-    """
     if OSR_total <= 64:
         # Single stage for OSR ≤ 64: minimal CIC droop to correct,
         # second FIR unnecessarily narrows passband
@@ -821,24 +677,7 @@ def auto_factor_osr(OSR_total: int) -> Tuple[int, int, int, int]:
 
 
 def find_maximum_stable_amplitude(architecture_class, config, 
-                                 target_sndr_drop: float = 3.0) -> Dict[str, float]:
-    """
-    Find Maximum Stable Amplitude (MSA) for a delta-sigma architecture.
-    
-    MSA is the highest input amplitude before SNDR drops significantly due to
-    integrator overload and instability. For 1st-order loops, MSA is typically
-    around 0.5 FS, while higher-order loops have lower MSA.
-    
-    Args:
-        architecture_class: Modulator class to test
-        config: Base simulation configuration
-        target_sndr_drop: SNDR drop threshold (dB) to define MSA
-        
-    Returns:
-        Dict with MSA results and recommendations
-    """
-    from src.architectures import SimulationConfig
-    
+                                 target_sndr_drop: float = 3.0) -> Dict[str, float]:    
     # Test amplitudes from 0.1 to 0.9 FS
     test_amplitudes = np.linspace(0.1, 0.9, 17)  # 0.1, 0.15, 0.2, ..., 0.9
     sndr_results = []
@@ -946,17 +785,6 @@ def find_maximum_stable_amplitude(architecture_class, config,
 
 def get_safe_test_amplitude(architecture_class, config, 
                            safety_margin: float = 0.1) -> float:
-    """
-    Get a safe test amplitude for an architecture based on its MSA characteristics.
-    
-    Args:
-        architecture_class: Modulator class
-        config: Simulation configuration
-        safety_margin: Safety margin below MSA (0.1 = 10% margin)
-        
-    Returns:
-        Safe test amplitude (FS units)
-    """
     arch_name = architecture_class.__name__
     
     # Architecture-specific MSA estimates (conservative)
