@@ -17,14 +17,11 @@ Script/
 │   ├── __init__.py                    # Package initialization
 │   ├── core.py                        # Core simulation functions
 │   ├── architectures.py               # Architecture implementations
-│   ├── fixed_point.py                 # Fixed-point arithmetic
-│   ├── decimator_validation.py        # Decimation validation
 │   └── architecture_scoreboard.py     # Architecture comparison
 │
 ├── tests/                             # Unit tests
 │   ├── test_unit.py                   # Main unit tests
 │   ├── test_decimator_validation.py   # Decimation filter tests
-│   ├── test_fixed_point_implementation.py # Fixed-point tests
 │   ├── test_phase_noise_fix.py        # Phase noise validation
 │   ├── test_realistic_comparator_unit.py # Comparator tests
 │   ├── test_realistic_comparators.py  # Advanced comparator tests
@@ -39,7 +36,6 @@ Script/
 │   ├── demo_sanity_check_fix.py       # Sanity check fixes
 │   ├── demo_tradeoff_fix.py           # Trade-off analysis
 │   ├── demo_v2t_methods.py            # V2T conversion methods
-│   ├── debug_fixed_point.py           # Fixed-point debugging
 │   ├── debug_two_stage.py             # Two-stage debugging
 │   ├── validation_demo.py             # Validation demonstrations
 │   └── advanced/                      # Advanced examples
@@ -56,8 +52,6 @@ Script/
 - **DeltaSigmaModulator**: Base class for all architectures
 - **SousaFirstOrderRC**: Traditional RC-based delta-sigma
 - **TDCDeltaSigma**: Time-to-digital converter based
-- **HybridTDCDeltaSigma**: Hybrid TDC implementation
-- **FixedPoint**: Complete fixed-point arithmetic system
 - **CICDecimator**: Efficient decimation filtering
 
 ### Test Suite (`tests/`)
@@ -65,7 +59,6 @@ Script/
 - Performance validation (SNDR, ENOB, SFDR, THD)
 - Repeatability testing with RNG seeds
 - Architecture-specific validation
-- Fixed-point arithmetic verification
 
 ### Examples (`examples/`)
 - Ready-to-run demonstration scripts

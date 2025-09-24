@@ -1,312 +1,176 @@
 import numpy as np
 from scipy import signal
-import matplotlib.pyplot as plt
-from typing import Tuple, Dict
-from architectures import SimulationConfig
+from typing import Tuple, Dict, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .architectures import SimulationConfig
+
 
 def create_coherent_test_signal(
     fs: float,
-    N_out: int,
+    n_out: int,
     osr: int,
     k: int = 7,
     amplitude: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Create a coherent sinusoidal stimulus for a decimated sequence."""
 
-    N_out = int(N_out)
+    n_out = int(n_out)
     osr = int(osr)
-    if N_out < 2 or osr < 1:
-        raise ValueError("N_out must be >= 2 and osr must be >= 1 for coherent tone generation")
+    if n_out < 2 or osr < 1:
+        raise ValueError("n_out must be >= 2 and osr must be >= 1 for coherent tone generation")
 
-    # Keep the stimulus safely away from DC and Nyquist
-    max_bin = max(1, N_out // 2 - 1)
+    max_bin = max(1, n_out // 2 - 1)
     k = max(1, min(int(k), max_bin))
-
-    while np.gcd(k, N_out) != 1 and k < max_bin:
+    while np.gcd(k, n_out) != 1 and k < max_bin:
         k += 1
-
-    if np.gcd(k, N_out) != 1:
-        # Fall back to the lowest safe bin if no coprime value was found
+    if np.gcd(k, n_out) != 1:
         k = 1
 
-    N_in = osr * N_out
+    n_in = osr * n_out
+    t = np.arange(n_in, dtype=float) / fs
     fs_out = fs / osr
-    fin = k * fs_out / N_out
-
-    t = np.arange(N_in, dtype=float) / fs
+    fin = k * fs_out / n_out
     signal_in = amplitude * np.sin(2 * np.pi * fin * t)
-
     return t, signal_in, fin
+
 
 class CICDecimator:
     def __init__(self, decimation_factor: int, num_stages: int = 3, differential_delay: int = 1):
-        self.R = decimation_factor  # Total decimation factor
-        self.N = num_stages  # Number of stages (3 for sinc³, classic for 1st-order ΣΔ)
-        self.M = differential_delay  # Differential delay (usually 1)
-        
-        # CIC gain compensation
+        self.R = decimation_factor
+        self.N = num_stages
+        self.M = differential_delay
         self.gain = (self.R * self.M) ** self.N
-        
-        # State variables
         self.integrator_states = np.zeros(self.N)
         self.comb_delays = [np.zeros(self.M) for _ in range(self.N)]
         self.sample_count = 0
-    
-    def reset(self):
-        """Reset filter states."""
+
+    def reset(self) -> None:
         self.integrator_states = np.zeros(self.N)
         self.comb_delays = [np.zeros(self.M) for _ in range(self.N)]
         self.sample_count = 0
-    
+
     def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Process signal through CIC filter."""
         output = []
-        
         for sample in input_signal:
-            # Integrator stages (run at high sample rate)
             current = sample
             for i in range(self.N):
                 self.integrator_states[i] += current
                 current = self.integrator_states[i]
-            
-            # Decimation - only process combs after R samples (not at first sample)
-            if (self.sample_count + 1) % self.R == 0:
-                # Comb stages (run at decimated rate)
-                comb_input = current
-                
-                for i in range(self.N):
-                    # Get M-delayed input to this comb stage
-                    delayed_sample = self.comb_delays[i][-1]  # M-1 delay
-                    
-                    # Comb difference: y[n] = x[n] - x[n-M]
-                    comb_output = comb_input - delayed_sample
-                    
-                    # Update delay line with the INPUT to this comb stage
-                    self.comb_delays[i][1:] = self.comb_delays[i][:-1]
-                    self.comb_delays[i][0] = comb_input  # Store comb INPUT, not output
-                    
-                    # Output of this comb becomes input to next comb
-                    comb_input = comb_output
-                
-                # Apply gain compensation and append
-                output.append(comb_input / self.gain)
-            
-            self.sample_count += 1
-        
-        return np.array(output)
 
-class TwoStageDecimator:
-    def __init__(self, osr: int, use_two_stage: bool = True):
-        self.osr = osr
-        self.use_two_stage = use_two_stage
-        
-        # Use auto-factoring to determine optimal R1, R2 and filter sizes
-        self.R1, self.R2, self.eq_taps, self.aa_taps = auto_factor_osr(osr)
-        
-        # Override to single stage if requested
-        if not use_two_stage:
-            self.R1 = osr
-            self.R2 = 1
-            self.eq_taps = 0
-            self.aa_taps = 0
-        
-        # Initialize CIC filter (sinc³ for first-order ΣΔ)
-        self.cic_filter = CICDecimator(self.R1, num_stages=3)
-        
-        # Design CIC equalization and final LPF if using two stages
-        if self.R2 > 1:
-            self._design_compensation_filters()
-        else:
-            # Single stage - no equalization needed
-            self.has_equalization = False
-            self.eq_coeffs = np.array([1.0])
-            self.eq_delay = 0
-    
-    def _design_compensation_filters(self):
-        # Stage 1: CIC droop equalization (only if needed)
-        fs_cic = 1.0  # Normalized frequency for CIC output rate
-        
-        if self.eq_taps and self.eq_taps > 0:
-            self.eq_coeffs = design_cic_eq(self.R1, N=3, M=1, taps=self.eq_taps, fs_cic=fs_cic)
-            self.eq_delay = len(self.eq_coeffs) // 2
-            self.has_equalization = True
-        else:
-            # No droop equalizer - pass through unchanged
-            self.eq_coeffs = np.array([1.0])
-            self.eq_delay = 0
-            self.has_equalization = False
-        
-        # Stage 2: Anti-aliasing LPF for final decimation
-        cutoff = 0.45 / self.R2  # Conservative cutoff
-        taps = self.aa_taps  # Use auto-determined tap count
-            
-        if taps % 2 == 0:
-            taps += 1
-        
-        self.lpf_coeffs = signal.firwin(taps, cutoff, window='hamming')
-        self.lpf_delay = taps // 2
-    
+            if (self.sample_count + 1) % self.R == 0:
+                comb_input = current
+                for i in range(self.N):
+                    delayed_sample = self.comb_delays[i][-1]
+                    comb_output = comb_input - delayed_sample
+                    self.comb_delays[i][1:] = self.comb_delays[i][:-1]
+                    self.comb_delays[i][0] = comb_input
+                    comb_input = comb_output
+                output.append(comb_input / self.gain)
+            self.sample_count += 1
+        return np.asarray(output, dtype=float)
+
+
+class DecimationFilter:
+    def __init__(self, decimation_factor: int, apply_fir: bool = True, num_stages: int = 3):
+        if decimation_factor < 1:
+            raise ValueError("decimation_factor must be >= 1")
+        self.osr = int(decimation_factor)
+        self.apply_fir = apply_fir
+        self.R1, self.R2 = self._factor_osr(self.osr)
+        self.cic_filter = CICDecimator(self.R1, num_stages=num_stages)
+        self.fir_window = None
+        if self.R2 > 1 and self.apply_fir:
+            taps = 63 if self.R2 <= 8 else 127
+            cutoff = 0.45 / self.R2
+            self.fir_window = signal.firwin(taps, cutoff, window="hamming")
+
+    @staticmethod
+    def _factor_osr(osr: int) -> Tuple[int, int]:
+        if osr <= 64:
+            return osr, 1
+        for candidate in (64, 32, 16, 8, 4, 2):
+            if candidate <= osr and osr % candidate == 0:
+                return candidate, osr // candidate
+        return osr, 1
+
     def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Process through two-stage decimation with optional CIC equalization."""
-        # Stage 1: CIC decimation by R1
+        if self.osr == 1:
+            return np.asarray(input_signal, dtype=float)
+
         self.cic_filter.reset()
-        cic_output = self.cic_filter.process(input_signal)
-        
-        if self.R2 == 1:
+        cic_output = self.cic_filter.process(np.asarray(input_signal, dtype=float))
+        if self.R2 == 1 or len(cic_output) == 0:
             return cic_output
-        
-        # Stage 1b: CIC droop equalization (optional)
-        if self.has_equalization:
-            eq_output = signal.lfilter(self.eq_coeffs, 1, cic_output)
-            # Compensate for equalization delay
-            if self.eq_delay < len(eq_output):
-                eq_output = eq_output[self.eq_delay:]
-        else:
-            # No equalization - pass through unchanged
-            eq_output = cic_output
-        
-        # Stage 2: Anti-aliasing LPF + decimation by R2 using polyphase
-        # Use resample_poly for efficient polyphase implementation
+
+        if not self.apply_fir or self.fir_window is None:
+            return cic_output[:: self.R2]
+
         try:
-            # resample_poly handles delay compensation automatically
-            final_output = signal.resample_poly(eq_output, up=1, down=self.R2, 
-                                                window=self.lpf_coeffs, padtype='constant')
-            return final_output
+            return signal.resample_poly(cic_output, up=1, down=self.R2, window=self.fir_window)
         except Exception:
-            # Fallback to manual implementation if resample_poly fails
-            lpf_output = signal.lfilter(self.lpf_coeffs, 1, eq_output)
-            
-            # Compensate for LPF delay
-            if self.lpf_delay < len(lpf_output):
-                lpf_output = lpf_output[self.lpf_delay:]
-            
-            # Final decimation by R2
-            return lpf_output[::self.R2] if len(lpf_output) >= self.R2 else lpf_output
+            return cic_output[:: self.R2]
+
 
 class SNDRAnalyzer:
     @staticmethod
-    def analyze_sndr(signal: np.ndarray, fs: float, fin: float, 
-                     n_harmonics: int = 5, guard_bins: int = 2) -> Tuple[float, float]:
-        N = len(signal)
-        if N < 64:
-            return -100.0, -16.0  # Invalid for short signals
-        
-        # Apply Blackman window
-        window = np.blackman(N)
-        windowed = signal * window
-        
-        # Normalize by window power
-        window_power = np.sum(window**2) / N
-        windowed = windowed / np.sqrt(window_power)
-        
-        # Use real FFT for one-sided spectrum
-        fft_result = np.fft.rfft(windowed) / N
-        psd = np.abs(fft_result)**2
-        
-        # Account for two-sided to one-sided conversion (except DC and Nyquist)
-        psd[1:-1] *= 2  # Double power for positive frequencies
-        
-        # Real frequency bins
-        freq_bins = np.fft.rfftfreq(N, 1/fs)
-        
-        # Find fundamental bin
-        fundamental_bin = int(np.round(fin * N / fs))
-        if fundamental_bin >= len(psd):
-            return -100.0, -16.0
-        
-        # Calculate signal power around fundamental (sum guard bins for better accuracy)
-        signal_start = max(0, fundamental_bin - guard_bins)
-        signal_end = min(len(psd), fundamental_bin + guard_bins + 1)
-        signal_power = np.sum(psd[signal_start:signal_end])
-        
-        # Create noise mask (all bins except fundamental and harmonics)
-        noise_mask = np.ones(len(psd), dtype=bool)
-        
-        # Notch DC
-        noise_mask[0] = False
-        
-        # Notch fundamental and harmonics
-        for h in range(1, n_harmonics + 2):  # Include fundamental (h=1)
-            harmonic_bin = fundamental_bin * h
-            if harmonic_bin < len(psd):
-                start_bin = max(0, harmonic_bin - guard_bins)
-                end_bin = min(len(psd), harmonic_bin + guard_bins + 1)
-                noise_mask[start_bin:end_bin] = False
-        
-        # Calculate noise power from remaining bins
-        noise_power = np.sum(psd[noise_mask])
-        
-        if noise_power <= 0 or signal_power <= 0:
-            return -100.0, -16.0
-        
-        # SNDR calculation
-        sndr = signal_power / noise_power
-        sndr_db = 10 * np.log10(sndr)
-        
-        # ENOB calculation
-        enob = (sndr_db - 1.76) / 6.02
-        
-        return sndr_db, enob
+    def analyze_sndr(signal: np.ndarray, fs: float, fin: float, n_harmonics: int = 5) -> Tuple[float, float]:
+        result = SNDRAnalyzer.analyze_comprehensive(signal, fs, fin, n_harmonics=n_harmonics)
+        return result["sndr_db"], result["enob"]
 
     @staticmethod
-    def analyze_comprehensive(signal: np.ndarray, fs: float, fin: float, 
-                            n_harmonics: int = 5, guard_bins: int = 2,
-                            idle_tone_threshold_db: float = -80.0) -> dict:
+    def analyze_comprehensive(signal: np.ndarray, fs: float, fin: float, n_harmonics: int = 5) -> dict:
         N = len(signal)
         if N < 64:
             return {
-                'sndr_db': -100.0, 'enob': -16.0, 'sfdr_db': -100.0, 'thd_db': -100.0,
-                'idle_tones': [], 'harmonics_db': [], 'dc_level_db': -100.0
+                "sndr_db": -100.0,
+                "enob": -16.0,
+                "sfdr_db": -100.0,
+                "thd_db": -100.0,
+                "idle_tones": [],
+                "harmonics_db": [],
+                "dc_level_db": -100.0,
             }
-        
-        # Apply Blackman window
+
+        guard_bins = 1
         window = np.blackman(N)
         windowed = signal * window
-        
-        # Normalize by window power
-        window_power = np.sum(window**2) / N
+        window_power = np.sum(window ** 2) / N
         windowed = windowed / np.sqrt(window_power)
-        
-        # Use real FFT for one-sided spectrum
+
         fft_result = np.fft.rfft(windowed) / N
-        psd = np.abs(fft_result)**2
-        
-        # Account for two-sided to one-sided conversion (except DC and Nyquist)
-        psd[1:-1] *= 2  # Double power for positive frequencies
-        
-        # Real frequency bins
-        freq_bins = np.fft.rfftfreq(N, 1/fs)
-        
-        # Find fundamental bin
+        psd = np.abs(fft_result) ** 2
+        psd[1:-1] *= 2
+        freq_bins = np.fft.rfftfreq(N, 1 / fs)
         fundamental_bin = int(np.round(fin * N / fs))
         if fundamental_bin >= len(psd):
             return {
-                'sndr_db': -100.0, 'enob': -16.0, 'sfdr_db': -100.0, 'thd_db': -100.0,
-                'idle_tones': [], 'harmonics_db': [], 'dc_level_db': -100.0
+                "sndr_db": -100.0,
+                "enob": -16.0,
+                "sfdr_db": -100.0,
+                "thd_db": -100.0,
+                "idle_tones": [],
+                "harmonics_db": [],
+                "dc_level_db": -100.0,
             }
-        
-        # Calculate signal power around fundamental
+
         signal_start = max(0, fundamental_bin - guard_bins)
         signal_end = min(len(psd), fundamental_bin + guard_bins + 1)
         signal_power = np.sum(psd[signal_start:signal_end])
-        
-        # DC level
+
         dc_power = psd[0]
         dc_level_db = 10 * np.log10(dc_power) if dc_power > 0 else -200.0
-        
-        # Find and measure harmonics
+
         harmonic_powers = []
         harmonic_bins = []
-        for h in range(2, n_harmonics + 2):  # Start from 2nd harmonic
+        for h in range(2, n_harmonics + 2):
             harmonic_bin = fundamental_bin * h
             if harmonic_bin < len(psd):
                 harm_start = max(0, harmonic_bin - guard_bins)
                 harm_end = min(len(psd), harmonic_bin + guard_bins + 1)
-                harm_power = np.sum(psd[harm_start:harm_end])
-                harmonic_powers.append(harm_power)
+                harmonic_powers.append(np.sum(psd[harm_start:harm_end]))
                 harmonic_bins.append(harmonic_bin)
-        
-        # Convert harmonic powers to dB relative to fundamental
+
         harmonics_db = []
         if signal_power > 0:
             for harm_power in harmonic_powers:
@@ -314,513 +178,231 @@ class SNDRAnalyzer:
                     harmonics_db.append(10 * np.log10(harm_power / signal_power))
                 else:
                     harmonics_db.append(-200.0)
-        
-        # Calculate THD (Total Harmonic Distortion)
+
         total_harmonic_power = sum(harmonic_powers)
         if signal_power > 0 and total_harmonic_power > 0:
             thd_db = 10 * np.log10(total_harmonic_power / signal_power)
         else:
             thd_db = -200.0
-        
-        # Create masks for SNDR and SFDR calculations
+
         signal_mask = np.zeros(len(psd), dtype=bool)
         signal_mask[signal_start:signal_end] = True
-        
         distortion_mask = np.zeros(len(psd), dtype=bool)
-        distortion_mask[0] = True  # Include DC
-        for i, harm_bin in enumerate(harmonic_bins):
+        distortion_mask[0] = True
+        for harm_bin in harmonic_bins:
             harm_start = max(0, harm_bin - guard_bins)
             harm_end = min(len(psd), harm_bin + guard_bins + 1)
             distortion_mask[harm_start:harm_end] = True
-        
-        # SNDR: Signal power vs. noise + distortion (excluding fundamental and harmonics)
         noise_mask = ~(signal_mask | distortion_mask)
         noise_power = np.sum(psd[noise_mask])
-        
-        if signal_power > 0 and noise_power > 0:
-            sndr_db = 10 * np.log10(signal_power / noise_power)
-        else:
-            sndr_db = -100.0
-        
-        # SFDR: Signal power vs. largest spurious tone
-        # Find largest spur excluding fundamental, harmonics, and DC
-        spur_mask = ~signal_mask  # Everything except fundamental
-        spur_mask[0] = False      # Exclude DC
-        
+
+        sndr_db = 10 * np.log10(signal_power / noise_power) if signal_power > 0 and noise_power > 0 else -100.0
+
+        spur_mask = ~signal_mask
+        spur_mask[0] = False
         if np.any(spur_mask):
             max_spur_power = np.max(psd[spur_mask])
             if signal_power > 0 and max_spur_power > 0:
                 sfdr_db = 10 * np.log10(signal_power / max_spur_power)
             else:
-                sfdr_db = 100.0  # No spurs found
+                sfdr_db = 100.0
         else:
             sfdr_db = 100.0
-        
-        # Idle tone detection: Look for high-Q bins near DC
-        # Typical idle tones appear at low frequencies in delta-sigma modulators
+
         idle_tones = []
         if signal_power > 0:
-            # Search in low frequency region (up to 1/10 of fundamental frequency)
             max_idle_bin = max(10, fundamental_bin // 10)
-            idle_threshold_linear = signal_power * 10**(idle_tone_threshold_db / 10)
-            
-            for i in range(1, min(max_idle_bin, len(psd))):  # Skip DC
+            idle_threshold_linear = signal_power * 10 ** (-80.0 / 10)
+            for i in range(1, min(max_idle_bin, len(psd))):
                 if psd[i] > idle_threshold_linear:
-                    # Check if it's not near fundamental or harmonics
                     is_near_signal = False
                     for check_bin in [fundamental_bin] + harmonic_bins:
                         if abs(i - check_bin) <= guard_bins * 2:
                             is_near_signal = True
                             break
-                    
                     if not is_near_signal:
-                        idle_tone_freq = freq_bins[i]
-                        idle_tone_level_db = 10 * np.log10(psd[i] / signal_power)
-                        idle_tones.append({
-                            'frequency_hz': idle_tone_freq,
-                            'level_db': idle_tone_level_db,
-                            'bin': i
-                        })
-        
-        # ENOB calculation
+                        idle_tones.append(
+                            {
+                                "frequency_hz": freq_bins[i],
+                                "level_db": 10 * np.log10(psd[i] / signal_power),
+                                "bin": i,
+                            }
+                        )
+
         enob = (sndr_db - 1.76) / 6.02
-        
         return {
-            'sndr_db': sndr_db,
-            'enob': enob,
-            'sfdr_db': sfdr_db,
-            'thd_db': thd_db,
-            'harmonics_db': harmonics_db,
-            'dc_level_db': dc_level_db,
-            'idle_tones': idle_tones,
-            'fundamental_power_db': 10 * np.log10(signal_power) if signal_power > 0 else -200.0,
-            'noise_floor_db': 10 * np.log10(noise_power / len(psd[noise_mask])) if noise_power > 0 else -200.0
+            "sndr_db": sndr_db,
+            "enob": enob,
+            "sfdr_db": sfdr_db,
+            "thd_db": thd_db,
+            "harmonics_db": harmonics_db,
+            "dc_level_db": dc_level_db,
+            "idle_tones": idle_tones,
+            "fundamental_power_db": 10 * np.log10(signal_power) if signal_power > 0 else -200.0,
+            "noise_floor_db": 10 * np.log10(noise_power / max(1, np.sum(noise_mask))) if noise_power > 0 else -200.0,
         }
-    
+
     @staticmethod
     def theoretical_enob(order: int, osr: int) -> float:
         if osr <= 0:
             return 0.0
-        
-        # For 1-bit quantizer
-        N_bits = 1
+        n_bits = 1
         L = order
-        
-        # Calculate the noise shaping factor with π^(2L) correction
         noise_shaping_factor = (2 * L + 1) / (np.pi ** (2 * L))
-        
-        # SNR in dB with correct formula
-        snr_db = 6.02 * N_bits + 1.76 + 10 * np.log10(noise_shaping_factor * (osr ** (2 * L + 1)))
-        
-        # Convert to ENOB
-        enob = (snr_db - 1.76) / 6.02
-        
-        return enob
+        snr_db = 6.02 * n_bits + 1.76 + 10 * np.log10(noise_shaping_factor * (osr ** (2 * L + 1)))
+        return (snr_db - 1.76) / 6.02
+
 
 class DeltaSigmaModulator:
-    """Base class for delta-sigma modulators with proper physics."""
-    
-    def __init__(self, order: int = 1, osr: int = 64, enable_nonlinearity: bool = False, rng_seed: int = None):
-        """Initialize delta-sigma modulator. Only 1st-order is supported."""
+    """Base class for delta-sigma modulators."""
+
+    def __init__(self, order: int = 1, osr: int = 64, enable_nonidealities: bool = False, rng_seed: int = None):
         if order > 1:
-            raise NotImplementedError(f"Order {order} not supported. Use order=1 only.")
-            
+            raise NotImplementedError("Only first-order loops are implemented")
         self.order = order
         self.osr = osr
-        self.enable_nonlinearity = enable_nonlinearity
-        
-        # Initialize per-instance RNG for reproducible results
-        if rng_seed is not None:
-            self.rng = np.random.RandomState(rng_seed)
-        else:
-            self.rng = np.random.RandomState(42)  # Fixed seed for reproducibility
-            
+        self.enable_nonidealities = enable_nonidealities
+        self.rng = np.random.RandomState(rng_seed if rng_seed is not None else 42)
         self.reset()
-    
-    def reset(self):
-        """Reset modulator state."""
-        if self.order == 1:
-            self.state = 0.0
-        else:
-            # Should not reach here due to constructor check
-            raise NotImplementedError(f"Order {self.order} not supported")
+
+    def reset(self) -> None:
+        if self.order != 1:
+            raise NotImplementedError("Only first-order loops are implemented")
+        self.state = 0.0
         self.output_history = []
-    
+
     def process_sample(self, input_sample: float) -> float:
-        """Process a single input sample."""
-        if self.order == 1:
-            return self._process_first_order(input_sample)
-        else:
-            # Should not reach here due to constructor check
-            raise NotImplementedError(f"Order {self.order} not supported")
-    
-    def _process_first_order(self, x: float) -> float:
-        """First-order modulator with optional nonlinearity."""
-        # Get previous feedback
+        if self.order != 1:
+            raise NotImplementedError("Only first-order loops are implemented")
         feedback = self.output_history[-1] if self.output_history else 0.0
-        
-        # Integrator: accumulate the difference
-        error = x - feedback
-        self.state = self.state + error
-        
-        # Apply integrator leakage (optional)
-        if self.enable_nonlinearity:
-            leak_factor = 0.9999  # Very small leakage
-            self.state *= leak_factor
-        
-        # Quantizer decision variable with optional offset/hysteresis/dither
-        decision_variable = self.state
-        if self.enable_nonlinearity:
-            # Add quantizer non-idealities to the decision variable (not feedback)
-            # Use per-instance seeded RNG for reproducible results
-            offset = 0.01 * self.rng.randn()  # Small random offset
-            dither = 0.005 * self.rng.randn()  # Small dither
-            decision_variable += offset + dither
-        
-        # Quantizer
+        error = input_sample - feedback
+        self.state += error
+        if self.enable_nonidealities:
+            self.state *= 0.9999
+            decision_variable = self.state + 0.01 * self.rng.randn() + 0.005 * self.rng.randn()
+        else:
+            decision_variable = self.state
         output = 1.0 if decision_variable >= 0 else -1.0
         self.output_history.append(output)
-        
-        # Limit history length
         if len(self.output_history) > 10:
             self.output_history = self.output_history[-10:]
-        
         return output
 
     def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Process complete signal."""
         output = np.zeros(len(input_signal))
         for i, sample in enumerate(input_signal):
             output[i] = self.process_sample(sample)
         return output
 
-class DecimationFilter:
-    def __init__(self, decimation_factor: int, filter_type: str = "two_stage"):
-        self.decimation_factor = decimation_factor
-        self.filter_type = filter_type
-        
-        # Use two-stage decimation for better performance
-        self.decimator = TwoStageDecimator(decimation_factor, 
-                                         use_two_stage=(filter_type == "two_stage"))
-    
-    def process(self, input_signal: np.ndarray) -> np.ndarray:
-        """Apply decimation filtering."""
-        if self.decimation_factor == 1:
-            return input_signal
-        
-        return self.decimator.process(input_signal)
 
 class PerformanceAnalyzer:
-    
     @staticmethod
-    def analyze_signal(signal: np.ndarray, fs: float, fin: float, 
-                      plot: bool = False) -> Tuple[float, float]:
+    def analyze_signal(signal: np.ndarray, fs: float, fin: float) -> Tuple[float, float]:
         if len(signal) < 64:
             return -100.0, -16.0
-        
-        # Use last N samples (skip transient)
         N_analyze = min(len(signal), 4096)
         if len(signal) > N_analyze:
-            # Skip initial samples (transient)
-            skip_samples = len(signal) - N_analyze
-            signal_analyze = signal[skip_samples:]
+            signal_analyze = signal[-N_analyze:]
         else:
             signal_analyze = signal
-        
-        # Perform SNDR analysis
         sndr_db, enob = SNDRAnalyzer.analyze_sndr(signal_analyze, fs, fin)
-        
-        if plot and len(signal_analyze) >= 256:
-            plt.figure(figsize=(12, 8))
-            
-            # Time domain
-            plt.subplot(2, 2, 1)
-            t = np.arange(len(signal_analyze)) / fs
-            plt.plot(t[:500] * 1000, signal_analyze[:500])
-            plt.xlabel('Time (ms)')
-            plt.ylabel('Amplitude')
-            plt.title('Output Signal (Time Domain)')
-            plt.grid(True)
-            
-            # Frequency domain
-            plt.subplot(2, 2, 2)
-            N = len(signal_analyze)
-            window = np.blackman(N)
-            windowed = signal_analyze * window
-            fft_result = np.fft.fft(windowed) / N
-            freqs = np.fft.fftfreq(N, 1/fs)
-            psd_db = 20 * np.log10(np.abs(fft_result) + 1e-12)
-            
-            plt.plot(freqs[:N//2] / 1000, psd_db[:N//2])
-            plt.axvline(fin / 1000, color='r', linestyle='--', label=f'Input: {fin/1000:.1f} kHz')
-            plt.xlabel('Frequency (kHz)')
-            plt.ylabel('Magnitude (dB)')
-            plt.title(f'Output Spectrum (SNDR: {sndr_db:.1f} dB, ENOB: {enob:.1f} bits)')
-            plt.legend()
-            plt.grid(True)
-            
-            plt.tight_layout()
-            plt.show()
-        
         return sndr_db, enob
-    
+
     @staticmethod
     def theoretical_enob(order: int, osr: int) -> float:
-        """Calculate theoretical ENOB."""
         return SNDRAnalyzer.theoretical_enob(order, osr)
 
+
 class FPGAResourceEstimator:
-    """Estimate FPGA resources for different architectures."""
-    
+    """Very coarse FPGA resource heuristic."""
+
     @staticmethod
-    def estimate_resources(order: int, osr: int, enable_fixed_point: bool = False) -> dict:
-        """Estimate basic FPGA resources."""
-        base_logic = 50 + order * 30 + int(np.log2(osr)) * 10
-        base_dsp = 1 + (order - 1)
-        base_memory = 32 + order * 16
-        
-        if enable_fixed_point:
-            base_logic *= 0.8  # Fixed-point is more efficient
-            
+    def estimate_resources(osr: int, architecture: str = "RC") -> Dict[str, float]:
+        osr = max(1, int(osr))
+        logic = 120 + 40 * np.log2(osr)
+        if architecture.lower() == "tdc":
+            logic += 120
+        dsp_blocks = 2 if architecture.lower() == "tdc" else 1
+        memory_bits = 256 if architecture.lower() == "tdc" else 128
         return {
-            "logic_elements": base_logic,
-            "dsp_blocks": base_dsp,
-            "memory_bits": base_memory,
-            "fixed_point_enabled": enable_fixed_point
+            "logic_elements": int(round(logic)),
+            "dsp_blocks": int(round(dsp_blocks)),
+            "memory_bits": int(round(memory_bits)),
         }
 
-def design_cic_eq(R1: int, N: int = 3, M: int = 1, taps: int = 21, fs_cic: float = 1.0) -> np.ndarray:
-    # Handle case where no equalization is requested
-    if taps <= 0:
-        return np.array([1.0])  # Unity impulse response (no filtering)
-    
-    # Frequency grid up to ~0.45 Nyquist
-    f = np.linspace(0.0, 0.45 * fs_cic / 2, 400)
-    w = 2 * np.pi * f / fs_cic
-    eps = 1e-12
-    
-    # CIC frequency response: |H_cic(ω)| = |sin(ω R M / 2) / sin(ω/2)|^N / (R M)^N
-    Hcic = (np.sin(w * R1 * M / 2 + eps) / np.sin(w / 2 + eps))**N / ((R1 * M) ** N)
-    
-    # Target response: 1/|H_cic(ω)|
-    target = 1 / np.maximum(np.abs(Hcic), 1e-6)
-    target /= target[0]  # Normalize DC gain
-    
-    # Least-squares FIR design
-    L = taps
-    n = np.arange(L)
-    A = np.cos(np.outer(w, n - (L - 1) / 2))
-    
-    # Weight function emphasizing top of passband
-    weight = 0.2 + 0.8 * (f / (0.45 * fs_cic / 2))
-    
-    # Solve weighted least-squares
-    h = np.linalg.lstsq((weight[:, None] * A), (weight * target), rcond=None)[0]
-    
-    # Normalize for unity DC gain
-    return h / np.sum(h)
 
-def auto_factor_osr(OSR_total: int) -> Tuple[int, int, int, int]:
-    if OSR_total <= 64:
-        # Single stage for OSR ≤ 64: minimal CIC droop to correct,
-        # second FIR unnecessarily narrows passband
-        return OSR_total, 1, 0, 0
-    
-    # Find R1 as largest power-of-two ≤ OSR/2
-    max_r1 = OSR_total // 2
-    R1 = 1
-    while R1 * 2 <= max_r1:
-        R1 *= 2
-    
-    # Calculate R2 (may not be exact integer, but close)
-    R2 = OSR_total // R1
-    
-    # Verify factorization and adjust if needed
-    if R1 * R2 != OSR_total:
-        # If not exact, try smaller R1 values
-        for r1_candidate in [R1 // 2, R1 // 4, R1 // 8]:
-            if r1_candidate >= 1 and OSR_total % r1_candidate == 0:
-                R1 = r1_candidate
-                R2 = OSR_total // R1
-                break
-        else:
-            # Fallback to single stage if no good factorization
-            R1 = OSR_total
-            R2 = 1
-    
-    # Determine tap counts based on factorization
-    if R2 == 1:
-        # Single stage
-        eq_taps = 0
-        aa_taps = 0
-    else:
-        # EQ design: only enable when R1 ≥ 32 AND total OSR < 2048 to avoid over-boost
-        if R1 >= 32 and OSR_total < 2048:
-            # EQ taps: scale with R1 but use smaller counts for smaller R1
-            if R1 >= 512:
-                # Reduce EQ taps for very high OSR to minimize over-boost
-                if OSR_total >= 1024:
-                    eq_taps = 11  # Much smaller EQ for OSR=1024
-                else:
-                    eq_taps = 21  # Proven value for moderate OSR
-            elif R1 >= 256:
-                eq_taps = 17  # Reduced for medium R1
-            elif R1 >= 128:
-                eq_taps = 13  # Reduced for smaller R1
-            elif R1 >= 64:
-                eq_taps = 11  # Small EQ for R1=64
-            else:  # R1 = 32
-                eq_taps = 7   # Minimal EQ for R1=32
-            eq_taps = eq_taps if eq_taps % 2 == 1 else eq_taps + 1  # Ensure odd
-        else:
-            # Skip EQ for R1 < 32 OR very high OSR (≥2048) to avoid over-boost
-            eq_taps = 0
-        
-        # AA taps: scale with R2 but be more conservative
-        if R2 <= 2:
-            aa_taps = 127  # Proven value for R2=2
-        elif R2 <= 4:
-            aa_taps = 95   # Good for R2=3,4
-        elif R2 <= 8:
-            aa_taps = 63   # Sufficient for moderate R2
-        elif R2 <= 16:
-            aa_taps = 95   # Need more taps for higher decimation
-        else:
-            aa_taps = 127  # Conservative for very high R2
-        aa_taps = aa_taps if aa_taps % 2 == 1 else aa_taps + 1  # Ensure odd
-    
-    return R1, R2, eq_taps, aa_taps
-
-
-def find_maximum_stable_amplitude(architecture_class, config, 
-                                 target_sndr_drop: float = 3.0) -> Dict[str, float]:    
-    # Test amplitudes from 0.1 to 0.9 FS
-    test_amplitudes = np.linspace(0.1, 0.9, 17)  # 0.1, 0.15, 0.2, ..., 0.9
-    sndr_results = []
-    stable_results = []
-    
-    print(f"🔍 Finding MSA for {architecture_class.__name__}:")
-    print(f"{'Amplitude':<12} {'SNDR':<8} {'Status':<12}")
-    print("-" * 35)
-    
+def find_maximum_stable_amplitude(architecture_class, config: "SimulationConfig", target_sndr_drop: float = 3.0) -> Dict[str, object]:
+    test_amplitudes = np.linspace(0.1, 0.9, 17)
+    results = []
     reference_sndr = None
-    
+
+    config_cls = config.__class__
+
     for amp in test_amplitudes:
         try:
-            # Create test configuration
-            test_config = SimulationConfig(
+            test_config = config_cls(
                 fs=config.fs,
-                osr=config.osr,
+                fin=getattr(config, "fin", None),
                 amplitude=amp,
-                rng_seed=config.rng_seed
+                osr=config.osr,
+                order=config.order,
+                n_samples=config.n_samples,
+                enable_nonidealities=config.enable_nonidealities,
+                fpga_family=config.fpga_family,
+                rng_seed=config.rng_seed,
             )
-            
-            # Create test signal
-            t, x, fin = create_coherent_test_signal(
-                test_config.fs, 1024, test_config.osr, k=7, amplitude=amp
-            )
-
-            # Ensure the architecture sees the coherent tone
+            t, x, fin = create_coherent_test_signal(test_config.fs, 1024, test_config.osr, k=7, amplitude=amp)
             test_config.fin = fin
-
-            # Create and test modulator
             mod = architecture_class(test_config)
             mod.reset()
-            
-            # Process signal
             bits = np.array([mod.process_sample(s) for s in x])
-            
-            # Use proper decimation filter for accurate SNDR measurement
-            decim = DecimationFilter(test_config.osr, "two_stage")
+            decim = DecimationFilter(test_config.osr)
             y = decim.process(bits)
             fs_out = test_config.fs / test_config.osr
-            
-            # Analyze SNDR
             sndr, enob = SNDRAnalyzer.analyze_sndr(y, fs_out, fin)
-            
-            # Set reference SNDR from low amplitude (stable region)
             if reference_sndr is None and amp <= 0.3:
                 reference_sndr = sndr
-            
-            # Check stability
-            sndr_drop = reference_sndr - sndr if reference_sndr else 0
-            is_stable = sndr_drop <= target_sndr_drop and sndr > 20  # Minimum performance
-            
-            sndr_results.append(sndr)
-            stable_results.append(is_stable)
-            
-            status = "✅ Stable" if is_stable else "❌ Unstable"
-            print(f"{amp:<12.2f} {sndr:<8.1f} {status:<12}")
-            
-        except Exception as e:
-            sndr_results.append(-100)
-            stable_results.append(False)
-            print(f"{amp:<12.2f} {'FAIL':<8} {'❌ Error':<12}")
-    
-    # Find MSA (highest stable amplitude)
-    stable_amplitudes = test_amplitudes[np.array(stable_results)]
-    msa = stable_amplitudes.max() if len(stable_amplitudes) > 0 else 0.1
-    
-    # Find peak SNDR in stable region
-    stable_sndr_values = np.array(sndr_results)[np.array(stable_results)]
-    peak_sndr = stable_sndr_values.max() if len(stable_sndr_values) > 0 else -100
-    
-    # Architecture-specific recommendations
-    arch_name = architecture_class.__name__
-    if "SousaFirstOrderRC" in arch_name or "TDC" in arch_name:
-        expected_msa = 0.5  # 1st-order typically stable to ~0.5 FS
+            sndr_drop = reference_sndr - sndr if reference_sndr is not None else 0.0
+            stable = sndr_drop <= target_sndr_drop and sndr > 20
+        except Exception:
+            sndr, enob, stable, fin = -100.0, -16.0, False, getattr(config, "fin", 0.0)
+        results.append({
+            "amplitude": amp,
+            "sndr_db": sndr,
+            "enob": enob,
+            "stable": bool(stable),
+            "test_frequency": fin,
+        })
+
+    stable_amplitudes = [r["amplitude"] for r in results if r["stable"]]
+    msa = max(stable_amplitudes) if stable_amplitudes else test_amplitudes[0]
+    stable_sndr_values = [r["sndr_db"] for r in results if r["stable"]]
+    peak_sndr = max(stable_sndr_values) if stable_sndr_values else -100.0
+    if "Sousa" in architecture_class.__name__ or "TDC" in architecture_class.__name__:
+        expected_msa = 0.5
         loop_order = 1
     else:
-        expected_msa = 0.3  # Higher-order loops have lower MSA
+        expected_msa = 0.3
         loop_order = 2
-    
-    results = {
-        'msa': msa,
-        'peak_sndr': peak_sndr,
-        'reference_sndr': reference_sndr or -100,
-        'expected_msa': expected_msa,
-        'loop_order': loop_order,
-        'test_amplitudes': test_amplitudes.tolist(),
-        'sndr_results': sndr_results,
-        'stable_results': stable_results,
-        'architecture': arch_name
+    return {
+        "msa": msa,
+        "peak_sndr": peak_sndr,
+        "reference_sndr": reference_sndr if reference_sndr is not None else -100.0,
+        "expected_msa": expected_msa,
+        "loop_order": loop_order,
+        "samples": results,
     }
-    
-    # Summary
-    print(f"\n📊 MSA Analysis Results:")
-    print(f"   Maximum Stable Amplitude: {msa:.2f} FS")
-    print(f"   Peak SNDR in stable region: {peak_sndr:.1f} dB")
-    print(f"   Expected MSA for {loop_order}st-order: {expected_msa:.2f} FS")
-    
-    if msa >= expected_msa * 0.8:
-        print("   ✅ MSA meets expectations")
-    elif msa >= expected_msa * 0.6:
-        print("   ⚠️  MSA below expectations but acceptable")
-    else:
-        print("   ❌ MSA significantly below expectations")
-    
-    return results
 
 
-def get_safe_test_amplitude(architecture_class, config, 
-                           safety_margin: float = 0.1) -> float:
+def get_safe_test_amplitude(architecture_class, config: "SimulationConfig", safety_margin: float = 0.1) -> float:
     arch_name = architecture_class.__name__
-    
-    # Architecture-specific MSA estimates (conservative)
     if "SousaFirstOrderRC" in arch_name:
-        estimated_msa = 0.5   # 1st-order RC
+        estimated_msa = 0.5
     elif "TDC" in arch_name:
-        estimated_msa = 0.45  # TDC-based, slightly lower due to noise
-    elif "Hybrid" in arch_name:
-        estimated_msa = 0.48  # Hybrid, between RC and TDC
+        estimated_msa = 0.45
     else:
-        estimated_msa = 0.3   # Higher-order, conservative
-    
-    # Apply safety margin
+        estimated_msa = 0.3
     safe_amplitude = estimated_msa * (1.0 - safety_margin)
-    
-    # Cap at reasonable limits
-    safe_amplitude = min(safe_amplitude, 0.6)  # Never exceed 0.6 FS
-    safe_amplitude = max(safe_amplitude, 0.1)  # Never below 0.1 FS
-    
+    safe_amplitude = min(safe_amplitude, 0.6)
+    safe_amplitude = max(safe_amplitude, 0.1)
     return safe_amplitude

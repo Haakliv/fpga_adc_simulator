@@ -29,7 +29,6 @@ python main.py
 │   ├── core.py               # Signal processing, analysis, decimation
 │   ├── architectures.py      # Delta-sigma architectures 
 │   ├── architecture_scoreboard.py  # Multi-criteria evaluation
-│   └── fixed_point.py        # Fixed-point arithmetic
 ├── activate.sh               # Virtual environment activation
 ├── requirements.txt          # Minimal dependencies
 └── venv/                     # Virtual environment

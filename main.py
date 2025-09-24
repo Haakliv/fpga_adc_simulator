@@ -10,26 +10,20 @@ from src.core import (
     create_coherent_test_signal,
     find_maximum_stable_amplitude,
 )
-from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma)
+from src.architectures import (SimulationConfig, SousaFirstOrderRC, TDCDeltaSigma)
 
 def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_signal_bandwidth_hz=500e3):
-    # Calculate nominal OSR for target bandwidth
     nominal_osr = int(base_config.fs / (2 * target_signal_bandwidth_hz))
-    
-    # Create OSR sweep around the nominal value (−2 to +4 octaves, staying practical)
-    osr_factors = [1/4, 1/2, 1, 2, 4, 8, 16]  # Extended sweep range around nominal
-    osrs = [max(8, int(nominal_osr * factor)) for factor in osr_factors]
-    osrs = sorted(list(set(osrs)))  # Remove duplicates and sort
-    
-    # Limit maximum OSR to avoid impractical decimation ratios
-    max_practical_osr = min(2048, int(base_config.fs / (2 * 10e3)))  # Don't go below 10 kHz output bandwidth
+    osr_factors = [1 / 4, 1 / 2, 1, 2, 4, 8, 16]
+    osrs = sorted({max(8, int(nominal_osr * factor)) for factor in osr_factors})
+    max_practical_osr = min(2048, int(base_config.fs / (2 * 10e3)))
     osrs = [osr for osr in osrs if osr <= max_practical_osr]
-    
-    filter_types = ["single_stage", "two_stage"]
+
+    filter_modes = [("cic_only", False), ("cic_fir", True)]
     N_out = 1024
 
     best_result = None
-    best_sndr = -100
+    best_sndr = -100.0
     results = []
 
     print(f"\n  OSR Sweep for {arch_name} (Coherent Stimulus, N_out={N_out}):")
@@ -42,7 +36,7 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
     print(f"  {'-'*85}")
 
     for osr in osrs:
-        for filter_type in filter_types:
+        for filter_label, apply_fir in filter_modes:
             config = SimulationConfig(
                 fs=base_config.fs,
                 fin=base_config.fin,
@@ -50,41 +44,28 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                 n_samples=N_out * osr,
                 osr=osr,
                 order=base_config.order,
-                quantizer_bits=base_config.quantizer_bits,
-                enable_noise=base_config.enable_noise,
+                enable_nonidealities=base_config.enable_nonidealities,
                 fpga_family=base_config.fpga_family,
-                enable_fixed_point=base_config.enable_fixed_point
+                rng_seed=base_config.rng_seed,
             )
 
             try:
-                # Coherent tone
                 t, test_signal, fin_coherent = create_coherent_test_signal(
                     config.fs, N_out, osr, k=7, amplitude=config.amplitude)
-
                 if len(test_signal) > config.n_samples:
                     test_signal = test_signal[:config.n_samples]
-
-                # Ensure the architecture configuration uses the coherent tone
                 config.fin = fin_coherent
 
-                # Instantiate architecture
-                try:
-                    if architecture_class == SousaFirstOrderRC:
-                        arch = architecture_class(config,
-                                                  rc_time_constant=100.0/config.fs,  # τ = 100*T_s
-                                                  hysteresis=0.0,
-                                                  excess_loop_delay=0.0,
-                                                  dac_type="NRZ",
-                                                  dither_amplitude=0.0)
-                    else:
-                        arch = architecture_class(config)
-                except TypeError:
-                    arch = architecture_class()
-                    arch.config = config
+                arch = architecture_class(config) if architecture_class != SousaFirstOrderRC else architecture_class(
+                    config,
+                    rc_time_constant=100.0 / config.fs,
+                    hysteresis=0.0,
+                    excess_loop_delay=0.0,
+                    dac_type="NRZ",
+                    dither_amplitude=0.0,
+                )
 
-                # Force desired decimator topology for the sweep
-                arch.decimation_filter = DecimationFilter(osr, filter_type)
-
+                arch.decimation_filter = DecimationFilter(osr, apply_fir=apply_fir)
                 processed = arch.process(test_signal)
                 fs_output = config.fs / osr
 
@@ -94,22 +75,18 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                     analyzed_len = 0
                 else:
                     processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-
-                    # Use comprehensive analysis to get SNDR, SFDR, and THD
                     analysis_results = SNDRAnalyzer.analyze_comprehensive(
                         processed_analyze, fs_output, fin_coherent)
-                    
                     sndr_db = analysis_results['sndr_db']
                     enob = analysis_results['enob']
                     sfdr_db = analysis_results['sfdr_db']
                     thd_db = analysis_results['thd_db']
-                    
                     status = "✅ OK" if sndr_db > -50 and enob > -8 else "⚠️ LOW"
                     analyzed_len = len(processed_analyze)
 
                 result = {
                     'osr': osr,
-                    'filter_type': filter_type,
+                    'filter_type': filter_label,
                     'fs_output': fs_output,
                     'sndr_db': sndr_db,
                     'enob': enob,
@@ -119,11 +96,11 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                     'analyzed_samples': analyzed_len,
                     'fin_coherent': fin_coherent,
                     'theoretical_enob': PerformanceAnalyzer.theoretical_enob(config.order, osr),
-                    'config': config
+                    'config': config,
                 }
                 results.append(result)
 
-                print(f"  {osr:<6} {filter_type:<12} {fs_output/1e3:<8.0f} {sndr_db:<8.1f} {enob:<8.1f} "
+                print(f"  {osr:<6} {filter_label:<12} {fs_output/1e3:<8.0f} {sndr_db:<8.1f} {enob:<8.1f} "
                       f"{sfdr_db:<8.1f} {thd_db:<8.1f} {status:<10}")
 
                 if sndr_db > best_sndr and np.isfinite(sndr_db):
@@ -131,24 +108,23 @@ def test_osr_sweep_coherent(base_config, architecture_class, arch_name, target_s
                     best_result = result.copy()
 
             except Exception as e:
-                print(f"  {osr:<6} {filter_type:<12} ERROR   ERROR   ERROR   ERROR   {str(e)[:15]}")
+                print(f"  {osr:<6} {filter_label:<12} ERROR   ERROR   ERROR   ERROR   {str(e)[:15]}")
 
     return best_result, results
 
 
+
 def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
-    # Define sweep parameters
-    delays = [0.0, 0.7, 1.0]  # Excess loop delay in clock cycles
-    dac_types = ["NRZ", "HRZ"]  # DAC pulse shapes
+    delays = [0.0, 0.7, 1.0]
+    dac_types = ["NRZ", "HRZ"]
     N_out = 1024
-    
+
     best_result = None
-    best_sndr = -100
+    best_sndr = -100.0
     results = []
 
     print(f"\n  Delay×DAC Sweep for {arch_name} (OSR={target_osr}, N_out={N_out}):")
     print(f"  Testing: delay ∈ {{0, 0.7, 1.0}} × DAC ∈ {{NRZ, HRZ}}")
-    print(f"  Expectation: If delay ≥ 0.7, HRZ usually saves stability. NRZ otherwise.")
     print(f"  {'Delay':<8} {'DAC':<6} {'f_out':<8} {'SNDR':<8} {'ENOB':<8} {'SFDR':<8} {'THD':<8} {'Status':<12}")
     print(f"  {'(cyc)':<8} {'Type':<6} {'(kHz)':<8} {'(dB)':<8} {'    ':<8} {'(dB)':<8} {'(dB)':<8} {'         ':<12}")
     print(f"  {'-'*85}")
@@ -162,35 +138,29 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                 n_samples=N_out * target_osr,
                 osr=target_osr,
                 order=base_config.order,
-                quantizer_bits=base_config.quantizer_bits,
-                enable_noise=base_config.enable_noise,
+                enable_nonidealities=base_config.enable_nonidealities,
                 fpga_family=base_config.fpga_family,
-                enable_fixed_point=base_config.enable_fixed_point
+                rng_seed=base_config.rng_seed,
             )
 
             try:
-                # Coherent tone
                 t, test_signal, fin_coherent = create_coherent_test_signal(
                     config.fs, N_out, target_osr, k=7, amplitude=config.amplitude)
-
                 if len(test_signal) > config.n_samples:
                     test_signal = test_signal[:config.n_samples]
-
-                # Update configuration with the coherent input tone
                 config.fin = fin_coherent
 
-                # Create Sousa architecture with specific delay and DAC configuration
-                arch = SousaFirstOrderRC(config,
-                                       rc_time_constant=100.0/config.fs,  # τ = 100*T_s
-                                       hysteresis=0.0,
-                                       excess_loop_delay=delay,
-                                       dac_type=dac_type,
-                                       dither_amplitude=0.0,
-                                       auto_stabilize=False)  # Disable auto-stabilize to test explicit combinations
+                arch = SousaFirstOrderRC(
+                    config,
+                    rc_time_constant=100.0 / config.fs,
+                    hysteresis=0.0,
+                    excess_loop_delay=delay,
+                    dac_type=dac_type,
+                    dither_amplitude=0.0,
+                    auto_stabilize=False,
+                )
 
-                # Use single-stage decimation for consistent comparison
-                arch.decimation_filter = DecimationFilter(target_osr, "single_stage")
-
+                arch.decimation_filter = DecimationFilter(target_osr, apply_fir=False)
                 processed = arch.process(test_signal)
                 fs_output = config.fs / target_osr
 
@@ -200,26 +170,22 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                     analyzed_len = 0
                 else:
                     processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-
-                    # Use comprehensive analysis to get SNDR, SFDR, and THD
                     analysis_results = SNDRAnalyzer.analyze_comprehensive(
                         processed_analyze, fs_output, fin_coherent)
-                    
                     sndr_db = analysis_results['sndr_db']
                     enob = analysis_results['enob']
                     sfdr_db = analysis_results['sfdr_db']
                     thd_db = analysis_results['thd_db']
-                    
-                    # Enhanced status based on delay-DAC combination expectations
+
                     if delay >= 0.7 and dac_type == "HRZ":
                         expected_status = "✅ EXPECTED" if sndr_db > -50 and enob > -8 else "⚠️ UNEXPECTED"
                     elif delay < 0.7 and dac_type == "NRZ":
                         expected_status = "✅ EXPECTED" if sndr_db > -50 and enob > -8 else "⚠️ DEGRADED"
                     elif delay >= 0.7 and dac_type == "NRZ":
                         expected_status = "⚠️ UNSTABLE?" if sndr_db <= -50 else "🔍 STABLE?"
-                    else:  # delay < 0.7 and dac_type == "HRZ"
+                    else:
                         expected_status = "✅ OK" if sndr_db > -50 and enob > -8 else "⚠️ LOW"
-                    
+
                     status = expected_status
                     analyzed_len = len(processed_analyze)
 
@@ -235,7 +201,7 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                     'output_samples': len(processed),
                     'analyzed_samples': analyzed_len,
                     'fin_coherent': fin_coherent,
-                    'config': config
+                    'config': config,
                 }
                 results.append(result)
 
@@ -251,407 +217,36 @@ def test_delay_dac_sweep(base_config, arch_name, target_osr=128):
                 print(f"  {delay:<8.1f} {dac_type:<6} {'ERROR':<8} {'ERROR':<8} {'ERROR':<8} "
                       f"{'ERROR':<8} {'ERROR':<8} {status:<12}")
 
-    # Analysis summary
     if results:
         print(f"\n  📊 Delay×DAC Analysis Summary:")
-        
-        # Group results by delay
         delay_groups = {}
         for result in results:
-            delay = result['delay']
-            if delay not in delay_groups:
-                delay_groups[delay] = []
-            delay_groups[delay].append(result)
-        
+            delay_groups.setdefault(result['delay'], []).append(result)
+
         for delay in sorted(delay_groups.keys()):
             group = delay_groups[delay]
             print(f"    Delay = {delay:.1f} cycles:")
-            
+
             nrz_results = [r for r in group if r['dac_type'] == 'NRZ']
             hrz_results = [r for r in group if r['dac_type'] == 'HRZ']
-            
+
             if nrz_results:
-                nrz_sndr = nrz_results[0]['sndr_db']
-                print(f"      NRZ: {nrz_sndr:.1f} dB SNDR")
-            
+                print(f"      NRZ: {nrz_results[0]['sndr_db']:.1f} dB SNDR")
             if hrz_results:
-                hrz_sndr = hrz_results[0]['sndr_db']
-                print(f"      HRZ: {hrz_sndr:.1f} dB SNDR")
-                
-                if nrz_results and hrz_results:
-                    improvement = hrz_sndr - nrz_sndr
+                print(f"      HRZ: {hrz_results[0]['sndr_db']:.1f} dB SNDR")
+                if nrz_results:
+                    improvement = hrz_results[0]['sndr_db'] - nrz_results[0]['sndr_db']
                     if improvement > 3.0:
-                        print(f"      → HRZ improves by {improvement:.1f} dB ✅")
-                    elif improvement > 0:
-                        print(f"      → HRZ improves by {improvement:.1f} dB")
-                    elif improvement > -3.0:
-                        print(f"      → Similar performance ({improvement:+.1f} dB)")
+                        print("        ✅ HRZ significantly improves SNDR over NRZ")
+                    elif improvement > 0.5:
+                        print("        ➖ HRZ marginally improves SNDR over NRZ")
                     else:
-                        print(f"      → NRZ better by {abs(improvement):.1f} dB")
-        
-        # Best combination recommendation
-        if best_result:
-            print(f"    Best combination: Delay={best_result['delay']:.1f}, DAC={best_result['dac_type']}")
-            print(f"    → {best_result['sndr_db']:.1f} dB SNDR, {best_result['enob']:.1f} bits ENOB")
+                        print("        ⚠️ HRZ provides limited benefit over NRZ")
+    else:
+        print(f"❌ No valid delay×DAC sweep results for {arch_name}")
 
     return best_result, results
 
-
-def test_rc_integrator_sweep(base_config, arch_name, target_osr=128):
-    # Define τ/Ts ratios to test
-    tau_ts_ratios = [200, 1000, 10000]  # τ/Ts ∈ {200, 1k, 10k}
-    N_out = 1024
-    
-    best_result = None
-    best_sndr = -100
-    results = []
-
-    print(f"\n  RC Integrator Sweep for {arch_name} (OSR={target_osr}, N_out={N_out}):")
-    print(f"  Testing: τ/Ts ∈ {{200, 1k, 10k}} (integrator strength)")
-    print(f"  Theory: Low τ/Ts → leaky integrator, High τ/Ts → slow but clean")
-    print(f"  {'τ/Ts':<8} {'τ(μs)':<8} {'f_out':<8} {'SNDR':<8} {'ENOB':<8} {'SFDR':<8} {'THD':<8} {'Behavior':<12}")
-    print(f"  {'    ':<8} {'     ':<8} {'(kHz)':<8} {'(dB)':<8} {'    ':<8} {'(dB)':<8} {'(dB)':<8} {'        ':<12}")
-    print(f"  {'-'*90}")
-
-    for tau_ts_ratio in tau_ts_ratios:
-        config = SimulationConfig(
-            fs=base_config.fs,
-            fin=base_config.fin,
-            amplitude=base_config.amplitude,
-            n_samples=N_out * target_osr,
-            osr=target_osr,
-            order=base_config.order,
-            quantizer_bits=base_config.quantizer_bits,
-            enable_noise=base_config.enable_noise,
-            fpga_family=base_config.fpga_family,
-            enable_fixed_point=base_config.enable_fixed_point
-        )
-
-        try:
-            # Calculate RC time constant for desired τ/Ts ratio
-            Ts = 1.0 / config.fs  # Sampling period
-            rc_time_constant = tau_ts_ratio * Ts  # τ = (τ/Ts) × Ts
-
-            # Coherent tone
-            t, test_signal, fin_coherent = create_coherent_test_signal(
-                config.fs, N_out, target_osr, k=7, amplitude=config.amplitude)
-
-            if len(test_signal) > config.n_samples:
-                test_signal = test_signal[:config.n_samples]
-
-            # Align configuration with the coherent stimulus
-            config.fin = fin_coherent
-
-            # Create Sousa architecture with specific RC time constant
-            arch = SousaFirstOrderRC(config,
-                                   rc_time_constant=rc_time_constant,
-                                   hysteresis=0.0,
-                                   excess_loop_delay=0.0,
-                                   dac_type="NRZ",
-                                   dither_amplitude=0.0)
-
-            # Use single-stage decimation for consistent comparison
-            arch.decimation_filter = DecimationFilter(target_osr, "single_stage")
-
-            processed = arch.process(test_signal)
-            fs_output = config.fs / target_osr
-
-            if len(processed) < 64:
-                sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
-                behavior = "TOO SHORT"
-                analyzed_len = 0
-            else:
-                processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-
-                # Use comprehensive analysis to get SNDR, SFDR, and THD
-                analysis_results = SNDRAnalyzer.analyze_comprehensive(
-                    processed_analyze, fs_output, fin_coherent)
-                
-                sndr_db = analysis_results['sndr_db']
-                enob = analysis_results['enob']
-                sfdr_db = analysis_results['sfdr_db']
-                thd_db = analysis_results['thd_db']
-                
-                # Classify behavior based on τ/Ts ratio and performance
-                if tau_ts_ratio <= 500:
-                    if sndr_db > 50:
-                        behavior = "🔍 FAST&GOOD"  # Unexpected: leaky but still good
-                    else:
-                        behavior = "⚠️ LEAKY"      # Expected: leaky integrator
-                elif tau_ts_ratio <= 5000:
-                    if sndr_db > 60:
-                        behavior = "✅ BALANCED"   # Good compromise
-                    else:
-                        behavior = "⚠️ MODERATE"   # Moderate performance
-                else:  # tau_ts_ratio > 5000
-                    if sndr_db > 65:
-                        behavior = "✅ CLEAN"      # Expected: slow but clean
-                    else:
-                        behavior = "🔍 SLOW&LOW"   # Unexpected: slow but not clean
-                
-                analyzed_len = len(processed_analyze)
-
-            result = {
-                'tau_ts_ratio': tau_ts_ratio,
-                'rc_time_constant': rc_time_constant,
-                'osr': target_osr,
-                'fs_output': fs_output,
-                'sndr_db': sndr_db,
-                'enob': enob,
-                'sfdr_db': sfdr_db,
-                'thd_db': thd_db,
-                'output_samples': len(processed),
-                'analyzed_samples': analyzed_len,
-                'fin_coherent': fin_coherent,
-                'behavior': behavior,
-                'config': config
-            }
-            results.append(result)
-
-            # Convert time constant to microseconds for display
-            tau_us = rc_time_constant * 1e6
-            print(f"  {tau_ts_ratio:<8} {tau_us:<8.1f} {fs_output/1e3:<8.0f} {sndr_db:<8.1f} {enob:<8.1f} "
-                  f"{sfdr_db:<8.1f} {thd_db:<8.1f} {behavior:<12}")
-
-            if sndr_db > best_sndr and np.isfinite(sndr_db):
-                best_sndr = sndr_db
-                best_result = result.copy()
-
-        except Exception as e:
-            behavior = f"ERROR: {str(e)[:8]}"
-            tau_us = tau_ts_ratio * (1.0 / config.fs) * 1e6
-            print(f"  {tau_ts_ratio:<8} {tau_us:<8.1f} {'ERROR':<8} {'ERROR':<8} {'ERROR':<8} "
-                  f"{'ERROR':<8} {'ERROR':<8} {behavior:<12}")
-
-    # Analysis summary
-    if results:
-        print(f"\n  📊 RC Integrator Analysis Summary:")
-        
-        # Compare performance across τ/Ts ratios
-        for result in results:
-            tau_ts = result['tau_ts_ratio']
-            sndr = result['sndr_db']
-            behavior = result['behavior']
-            tau_us = result['rc_time_constant'] * 1e6
-            
-            print(f"    τ/Ts = {tau_ts:5d} (τ = {tau_us:6.1f} μs): {sndr:5.1f} dB SNDR → {behavior}")
-        
-        # Find optimal τ/Ts ratio
-        if best_result:
-            best_tau_ts = best_result['tau_ts_ratio']
-            best_sndr = best_result['sndr_db']
-            print(f"\n    🎯 Optimal τ/Ts: {best_tau_ts} → {best_sndr:.1f} dB SNDR")
-            
-            # Provide guidance
-            if best_tau_ts <= 500:
-                guidance = "Fast response, but check for leakage effects"
-            elif best_tau_ts <= 5000:
-                guidance = "Good balance between speed and precision"
-            else:
-                guidance = "Slow but clean integration, ideal for precision"
-            
-            print(f"    💡 Design guidance: {guidance}")
-        
-        # Performance trend analysis
-        valid_results = [r for r in results if np.isfinite(r['sndr_db'])]
-        if len(valid_results) >= 2:
-            # Sort by τ/Ts ratio
-            sorted_results = sorted(valid_results, key=lambda x: x['tau_ts_ratio'])
-            
-            print(f"\n    📈 Performance Trend:")
-            for i in range(len(sorted_results) - 1):
-                curr = sorted_results[i]
-                next_res = sorted_results[i + 1]
-                
-                improvement = next_res['sndr_db'] - curr['sndr_db']
-                tau_increase = next_res['tau_ts_ratio'] / curr['tau_ts_ratio']
-                
-                if improvement > 3.0:
-                    trend = f"Strong improvement (+{improvement:.1f} dB)"
-                elif improvement > 0:
-                    trend = f"Modest improvement (+{improvement:.1f} dB)"
-                elif improvement > -3.0:
-                    trend = f"Similar performance ({improvement:+.1f} dB)"
-                else:
-                    trend = f"Performance degradation ({improvement:+.1f} dB)"
-                
-                print(f"      {curr['tau_ts_ratio']} → {next_res['tau_ts_ratio']} ({tau_increase:.1f}×): {trend}")
-
-    return best_result, results
-
-
-def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
-    print(f"\n  TDC Quantizer Sweep for {arch_name} (OSR={target_osr}, N_out=1024):")
-    print(f"  Testing: LSB ∈ {{4 ps, 8 ps}} × jitter_rms ∈ {{1 ps, 3 ps}} (2×2 grid)")
-    print(f"  Theory: Lower LSB → better resolution, Lower jitter → better stability")
-    
-    # Define sweep parameters
-    lsb_values = [4e-12, 8e-12]     # 4 ps, 8 ps
-    jitter_values = [1e-12, 3e-12]  # 1 ps, 3 ps
-    
-    print(f"  LSB(ps)  Jitter   f_out    SNDR     ENOB     SFDR     THD      Quality    ")
-    print(f"           (ps)     (kHz)    (dB)              (dB)     (dB)                ")
-    print(f"  ---------------------------------------------------------------------------------")
-    
-    results = []
-    best_result = None
-    best_sndr = -100
-    
-    for tdc_lsb in lsb_values:
-        for jitter_rms in jitter_values:
-            try:
-                # Create coherent test signal
-                N_out = 1024
-                k = 7  # Coherent bin selection
-                t, test_signal, fin_coherent = create_coherent_test_signal(
-                    base_config.fs, N_out, target_osr, k=k, amplitude=base_config.amplitude)
-                
-                # Create test configuration
-                config = SimulationConfig(
-                    fs=base_config.fs,
-                    fin=fin_coherent,
-                    amplitude=base_config.amplitude,
-                    n_samples=len(test_signal),
-                    osr=target_osr,
-                    order=base_config.order,
-                    quantizer_bits=base_config.quantizer_bits,
-                    enable_noise=base_config.enable_noise,
-                    fpga_family=base_config.fpga_family,
-                    enable_fixed_point=base_config.enable_fixed_point,
-                    rng_seed=base_config.rng_seed
-                )
-                
-                # Create architecture with specific TDC parameters
-                if "VCO-TDC" in arch_name and "Hybrid" not in arch_name:
-                    arch = TDCDeltaSigma(config, tdc_lsb=tdc_lsb, jitter_rms=jitter_rms)
-                elif "Hybrid" in arch_name:
-                    arch = HybridTDCDeltaSigma(config, tdc_lsb=tdc_lsb, jitter_rms=jitter_rms)
-                else:
-                    continue  # Skip non-TDC architectures
-                
-                # Process signal
-                processed = arch.process(test_signal)
-                fs_output = config.fs / target_osr
-
-                # Analyze results (use last N_out samples)
-                if len(processed) < 64:
-                    sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
-                    quality = "TOO SHORT"
-                    analyzed_len = 0
-                else:
-                    processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
-
-                    # Use comprehensive analysis to get SNDR, SFDR, and THD
-                    analysis_results = SNDRAnalyzer.analyze_comprehensive(
-                        processed_analyze, fs_output, fin_coherent)
-                    
-                    sndr_db = analysis_results['sndr_db']
-                    enob = analysis_results['enob']
-                    sfdr_db = analysis_results['sfdr_db']
-                    thd_db = analysis_results['thd_db']
-                    
-                    # Classify quality based on LSB and jitter combination
-                    if tdc_lsb <= 4e-12 and jitter_rms <= 1e-12:
-                        if sndr_db > 45:
-                            quality = "🏆 PREMIUM"    # Best case: fine LSB + low jitter
-                        else:
-                            quality = "⚠️ UNEXPECT"   # Unexpected: should be good
-                    elif tdc_lsb <= 4e-12 or jitter_rms <= 1e-12:
-                        if sndr_db > 35:
-                            quality = "✅ GOOD"       # One good parameter
-                        else:
-                            quality = "⚠️ MODERATE"   # Moderate performance
-                    else:  # Both parameters are relaxed
-                        if sndr_db > 25:
-                            quality = "🔍 BASIC"      # Basic but usable
-                        else:
-                            quality = "❌ POOR"       # Poor performance
-                    
-                    analyzed_len = len(processed_analyze)
-
-                result = {
-                    'tdc_lsb': tdc_lsb,
-                    'jitter_rms': jitter_rms,
-                    'osr': target_osr,
-                    'fs_output': fs_output,
-                    'sndr_db': sndr_db,
-                    'enob': enob,
-                    'sfdr_db': sfdr_db,
-                    'thd_db': thd_db,
-                    'quality': quality,
-                    'analyzed_samples': analyzed_len,
-                    'arch_name': arch_name,
-                    'config': config,
-                    'tdc_optimized': True  # Mark as TDC-optimized
-                }
-                
-                results.append(result)
-                
-                # Track best result
-                if sndr_db > best_sndr and np.isfinite(sndr_db):
-                    best_sndr = sndr_db
-                    best_result = result.copy()
-                
-                # Display result
-                lsb_ps = tdc_lsb * 1e12
-                jitter_ps = jitter_rms * 1e12
-                print(f"  {lsb_ps:>6.0f}   {jitter_ps:>6.0f}    {fs_output/1e3:>6.0f}   {sndr_db:>6.1f}   {enob:>6.1f}   {sfdr_db:>6.1f}   {thd_db:>6.1f}   {quality:>10}")
-                
-            except Exception as e:
-                lsb_ps = tdc_lsb * 1e12
-                jitter_ps = jitter_rms * 1e12
-                print(f"  {lsb_ps:>6.0f}   {jitter_ps:>6.0f}    ERROR    ERROR    ERROR    ERROR    ERROR    ERROR       ({str(e)[:20]}...)")
-    
-    # Analysis summary
-    if results:
-        print(f"\n  📊 TDC Quantizer Analysis Summary:")
-        
-        for lsb in lsb_values:
-            lsb_results = [r for r in results if r['tdc_lsb'] == lsb and np.isfinite(r['sndr_db'])]
-            if lsb_results:
-                lsb_ps = lsb * 1e12
-                avg_sndr = np.mean([r['sndr_db'] for r in lsb_results])
-                jitter_range = f"{min([r['jitter_rms'] for r in lsb_results])*1e12:.0f}-{max([r['jitter_rms'] for r in lsb_results])*1e12:.0f}"
-                print(f"    LSB = {lsb_ps:>4.0f} ps (jitter {jitter_range} ps): {avg_sndr:>5.1f} dB SNDR average")
-        
-        for jitter in jitter_values:
-            jitter_results = [r for r in results if r['jitter_rms'] == jitter and np.isfinite(r['sndr_db'])]
-            if jitter_results:
-                jitter_ps = jitter * 1e12
-                avg_sndr = np.mean([r['sndr_db'] for r in jitter_results])
-                lsb_range = f"{min([r['tdc_lsb'] for r in jitter_results])*1e12:.0f}-{max([r['tdc_lsb'] for r in jitter_results])*1e12:.0f}"
-                print(f"    Jitter = {jitter_ps:>2.0f} ps (LSB {lsb_range} ps):     {avg_sndr:>5.1f} dB SNDR average")
-        
-        # Best combination recommendation
-        if best_result:
-            best_lsb_ps = best_result['tdc_lsb'] * 1e12
-            best_jitter_ps = best_result['jitter_rms'] * 1e12
-            print(f"\n    🎯 Optimal combination: LSB={best_lsb_ps:.0f} ps, Jitter={best_jitter_ps:.0f} ps")
-            print(f"    → {best_result['sndr_db']:.1f} dB SNDR, {best_result['enob']:.1f} bits ENOB")
-            
-            # Sensitivity analysis
-            lsb_sensitivity = []
-            jitter_sensitivity = []
-            
-            for r in results:
-                if np.isfinite(r['sndr_db']):
-                    if r['jitter_rms'] == best_result['jitter_rms']:  # Same jitter, varying LSB
-                        lsb_sensitivity.append((r['tdc_lsb'], r['sndr_db']))
-                    if r['tdc_lsb'] == best_result['tdc_lsb']:  # Same LSB, varying jitter
-                        jitter_sensitivity.append((r['jitter_rms'], r['sndr_db']))
-            
-            print(f"\n    📈 Sensitivity Analysis:")
-            if len(lsb_sensitivity) >= 2:
-                lsb_sorted = sorted(lsb_sensitivity)
-                lsb_delta = lsb_sorted[-1][1] - lsb_sorted[0][1]  # SNDR change
-                print(f"      LSB sensitivity: {lsb_delta:+.1f} dB over {lsb_sorted[0][0]*1e12:.0f}-{lsb_sorted[-1][0]*1e12:.0f} ps range")
-            
-            if len(jitter_sensitivity) >= 2:
-                jitter_sorted = sorted(jitter_sensitivity)
-                jitter_delta = jitter_sorted[0][1] - jitter_sorted[-1][1]  # Lower jitter = better SNDR
-                print(f"      Jitter sensitivity: {jitter_delta:+.1f} dB over {jitter_sorted[0][0]*1e12:.0f}-{jitter_sorted[-1][0]*1e12:.0f} ps range")
-
-    return best_result, results
 
 
 def test_dither_sweep(base_config, architecture_class, arch_name, target_osr=256):
@@ -668,6 +263,8 @@ def test_dither_sweep(base_config, architecture_class, arch_name, target_osr=256
         fs=base_config.fs,
         osr=target_osr,
         amplitude=base_config.amplitude,
+        enable_nonidealities=base_config.enable_nonidealities,
+        fpga_family=base_config.fpga_family,
         rng_seed=base_config.rng_seed
     )
     
@@ -705,7 +302,7 @@ def test_dither_sweep(base_config, architecture_class, arch_name, target_osr=256
             bits = np.array([mod.process_sample(s) for s in x])
             
             # Apply decimation filter
-            decim = DecimationFilter(test_config.osr, "single_stage")
+            decim = DecimationFilter(test_config.osr, apply_fir=False)
             processed = decim.process(bits)
             
             # Calculate metrics
@@ -801,11 +398,101 @@ def test_dither_sweep(base_config, architecture_class, arch_name, target_osr=256
     return best_result, results
 
 
+def test_tdc_quantizer_sweep(base_config, arch_name, target_osr=1024):
+    print(f"\n  TDC Quantizer Sweep for {arch_name} (OSR={target_osr}, N_out=1024):")
+    print(f"  Testing: LSB ∈ {4} ps, {8} ps × jitter_rms ∈ {1} ps, {3} ps (2×2 grid)")
+    print(f"  Theory: Lower LSB → better resolution, Lower jitter → better stability")
+
+    lsb_values = [4e-12, 8e-12]
+    jitter_values = [1e-12, 3e-12]
+
+    print(f"  LSB(ps)  Jitter   f_out    SNDR     ENOB     SFDR     THD      Quality    ")
+    print(f"           (ps)     (kHz)    (dB)              (dB)     (dB)                ")
+    print(f"  ---------------------------------------------------------------------------------")
+
+    results = []
+    best_result = None
+    best_sndr = -100.0
+
+    for tdc_lsb in lsb_values:
+        for jitter_rms in jitter_values:
+            try:
+                N_out = 1024
+                t, test_signal, fin_coherent = create_coherent_test_signal(
+                    base_config.fs, N_out, target_osr, k=7, amplitude=base_config.amplitude)
+
+                config = SimulationConfig(
+                    fs=base_config.fs,
+                    fin=fin_coherent,
+                    amplitude=base_config.amplitude,
+                    n_samples=len(test_signal),
+                    osr=target_osr,
+                    order=base_config.order,
+                    enable_nonidealities=base_config.enable_nonidealities,
+                    fpga_family=base_config.fpga_family,
+                    rng_seed=base_config.rng_seed,
+                )
+
+                if "VCO-TDC" not in arch_name:
+                    continue
+                arch = TDCDeltaSigma(config, tdc_lsb=tdc_lsb, jitter_rms=jitter_rms)
+
+                processed = arch.process(test_signal)
+                fs_output = config.fs / target_osr
+
+                if len(processed) < 64:
+                    sndr_db, enob, sfdr_db, thd_db = -100.0, -16.0, -100.0, -100.0
+                    quality = "TOO SHORT"
+                    analyzed_len = 0
+                else:
+                    processed_analyze = processed[-N_out:] if len(processed) > N_out else processed
+                    analysis_results = SNDRAnalyzer.analyze_comprehensive(
+                        processed_analyze, fs_output, fin_coherent)
+                    sndr_db = analysis_results['sndr_db']
+                    enob = analysis_results['enob']
+                    sfdr_db = analysis_results['sfdr_db']
+                    thd_db = analysis_results['thd_db']
+
+                    if tdc_lsb <= 4e-12 and jitter_rms <= 1e-12:
+                        quality = "🏆 PREMIUM" if sndr_db > 45 else "⚠️ UNEXPECT"
+                    elif tdc_lsb <= 4e-12 or jitter_rms <= 1e-12:
+                        quality = "✅ GOOD" if sndr_db > 35 else "⚠️ BORDER"
+                    else:
+                        quality = "⚠️ CHALLENGE" if sndr_db > 30 else "❌ LIMIT"
+                    analyzed_len = len(processed_analyze)
+
+                result = {
+                    'tdc_lsb_ps': tdc_lsb * 1e12,
+                    'jitter_ps': jitter_rms * 1e12,
+                    'fs_output': fs_output,
+                    'sndr_db': sndr_db,
+                    'enob': enob,
+                    'sfdr_db': sfdr_db,
+                    'thd_db': thd_db,
+                    'quality': quality,
+                    'config': config,
+                }
+                results.append(result)
+
+                print(f"  {tdc_lsb*1e12:<8.1f} {jitter_rms*1e12:<8.1f} {fs_output/1e3:<8.0f} {sndr_db:<8.1f} {enob:<8.1f} "
+                      f"{sfdr_db:<8.1f} {thd_db:<8.1f} {quality:<10}")
+
+                if sndr_db > best_sndr and np.isfinite(sndr_db):
+                    best_sndr = sndr_db
+                    best_result = result.copy()
+
+            except Exception as e:
+                print(f"  {tdc_lsb*1e12:<8.1f} {jitter_rms*1e12:<8.1f} ERROR    ERROR    ERROR    ERROR    {str(e)[:12]}")
+
+    return best_result, results
+
+
+
 def test_msa_sweep(base_config, architecture_class, arch_name, target_osr=256):
     print(f"\n🔍 MSA SWEEP - {arch_name}")
     print("=" * 50)
 
-    if architecture_class not in {SousaFirstOrderRC, TDCDeltaSigma, HybridTDCDeltaSigma}:
+    if architecture_class not in {SousaFirstOrderRC, TDCDeltaSigma}:
         print(f"❌ Architecture '{arch_name}' not supported for MSA sweep")
         return None, []
     
@@ -814,6 +501,8 @@ def test_msa_sweep(base_config, architecture_class, arch_name, target_osr=256):
         fs=base_config.fs,
         osr=target_osr,
         amplitude=0.75,  # Will be overridden for MSA search
+        enable_nonidealities=base_config.enable_nonidealities,
+        fpga_family=base_config.fpga_family,
         rng_seed=base_config.rng_seed
     )
     
@@ -852,6 +541,8 @@ def test_msa_sweep(base_config, architecture_class, arch_name, target_osr=256):
                 fs=test_config.fs,
                 osr=test_config.osr,
                 amplitude=test_amp,
+                enable_nonidealities=base_config.enable_nonidealities,
+                fpga_family=base_config.fpga_family,
                 rng_seed=test_config.rng_seed
             )
 
@@ -874,7 +565,7 @@ def test_msa_sweep(base_config, architecture_class, arch_name, target_osr=256):
             bits = np.array([mod.process_sample(s) for s in x])
             
             # Apply decimation filter
-            decim = DecimationFilter(test_config_amp.osr, "single_stage")
+            decim = DecimationFilter(test_config_amp.osr, apply_fir=False)
             processed = decim.process(bits)
             
             # Calculate metrics
@@ -975,7 +666,6 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
     arch_map = {
         'Sousa 1st-order RC': SousaFirstOrderRC,
         'VCO-TDC Σ∆': TDCDeltaSigma,
-        'Hybrid VCO-TDC Σ∆': HybridTDCDeltaSigma
     }
     
     architecture_class = arch_map.get(arch_name)
@@ -988,6 +678,8 @@ def test_decimation_chain_sweep(base_config, arch_name, target_osr=256):
         fs=base_config.fs,
         osr=target_osr,
         amplitude=base_config.amplitude,
+        enable_nonidealities=base_config.enable_nonidealities,
+        fpga_family=base_config.fpga_family,
         rng_seed=base_config.rng_seed
     )
     
@@ -1306,10 +998,8 @@ def main():
         n_samples=4096 * 16,        # Will be calculated as OSR * N_out
         osr=16,                     # Starting OSR (will be swept)
         order=1,                    # 1st order
-        quantizer_bits=1,           # 1-bit quantizer
-        enable_noise=True,
+        enable_nonidealities=True,
         fpga_family="Agilex 5",
-        enable_fixed_point=False,   # Start with floating point
         rng_seed=42                 # Fixed seed for repeatable results
     )
     
@@ -1319,10 +1009,9 @@ def main():
     print(f"  Nominal OSR (fs/2BW): {int(base_config.fs / (2 * 500e3))} → Output: {base_config.fs/1e3/int(base_config.fs / (2 * 500e3)):.0f} kHz")
     print(f"  Test Amplitude: {base_config.amplitude:.1%} full-scale (optimized for maximum speed)")
     print(f"  Target FPGA: {base_config.fpga_family}")
-    print(f"  Fixed-Point: {'Enabled' if base_config.enable_fixed_point else 'Disabled'}")
     print(f"  Output Length: N_out = 1024 (optimized for maximum speed)")
     print(f"  OSR Range: Bandwidth-aware sweep from −2 to +4 octaves around nominal (practical decimation ratios)")
-    print(f"  Filter Types: single_stage, two_stage (both tested, filter type controlled by test harness)")
+    print(f"  Filter Modes: cic_only, cic_fir (both tested via decimation filter configuration)")
     print(f"  Dither: Disabled for speed (enabled only in literature tests)")
     print()
     
@@ -1330,7 +1019,6 @@ def main():
     architectures = [
         ("Sousa 1st-order RC", SousaFirstOrderRC),
         ("VCO-TDC Σ∆", TDCDeltaSigma),
-        ("Hybrid VCO-TDC Σ∆", HybridTDCDeltaSigma),
     ]
     
     print("Testing True Delta-Sigma Architectures:")
@@ -1467,8 +1155,8 @@ def main():
                     resources = arch_instance.get_fpga_resources()
                     best_result['resources'] = resources
                 else:
-                    best_result['resources'] = FPGAResourceEstimator.estimate_resources(
-                        1, config.osr, config.enable_fixed_point)
+                    arch_type = 'TDC' if 'TDC' in arch_name else 'RC'
+                    best_result['resources'] = FPGAResourceEstimator.estimate_resources(config.osr, arch_type)
                     best_result['resources']['external_components'] = external_components
                 
                 all_arch_results.append(best_result)
@@ -1666,7 +1354,7 @@ def main():
             print(f"   External: {result['external_components']} components")
             print(f"   ✅ Best overall performance")
         else:
-            print(f"\n🚀 BEST HYBRID SOLUTION:")
+            print(f"\n🚀 BEST ARCHITECTURE WITH EXTERNAL COMPONENTS:")
             print(f"   ❌ No architectures with external components found!")
         
         # Section 3: Trade-off Analysis
@@ -1713,7 +1401,7 @@ def main():
         plt.figure(figsize=(10, 6))
         
         # Create OSR trend plot showing diminishing returns
-        arch_colors = {'Sousa 1st-order RC': 'blue', 'TDC Σ∆': 'red', 'Hybrid TDC-Σ∆': 'green'}
+        arch_colors = {'Sousa 1st-order RC': 'blue', 'VCO-TDC Σ∆': 'red'}
         osrs_unique = sorted(list(set([r['osr'] for r in all_sweep_results])))
         
         for arch_name in [r['arch_name'] for r in all_arch_results]:
@@ -1758,7 +1446,7 @@ def main():
                     print(f"   REASON: External components degrade performance by {abs(performance_diff):.1f} dB")
             else:
                 performance_diff = best_with_external['sndr_db'] - best_without_external['sndr_db']
-                print(f"   RECOMMENDED: {best_with_external['arch_name']} (Hybrid)")
+                print(f"   RECOMMENDED: {best_with_external['arch_name']} (External components)")
                 print(f"   REASON: Significant performance gain (+{performance_diff:.1f} dB) justifies external components")
         
         print(f"\n" + "=" * 80)
